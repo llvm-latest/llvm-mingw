@@ -19,7 +19,7 @@ set -e
 . ./logging.sh
 
 : ${LLVM_REPOSITORY:=https://github.com/llvm/llvm-project.git}
-: ${LLVM_VERSION:=llvmorg-23.1.5}
+: ${LLVM_VERSION:=59ac9a287714722a0535f30f45fd11c28793d240}
 ASSERTS=OFF
 unset HOST
 BUILDDIR="build"
