@@ -102,7 +102,7 @@ if [ "$(uname)" = "Darwin" ]; then
         CONFIGFLAGS="$CONFIGFLAGS --host=$NONNATIVE_ARCH-apple-darwin"
     fi
 
-    : ${MACOS_REDIST_VERSION:=10.12}
+    : ${MACOS_REDIST_VERSION:=10.13}
     export CFLAGS="$CFLAGS -mmacosx-version-min=$MACOS_REDIST_VERSION"
 fi
 

@@ -20,7 +20,7 @@ set -e
 
 : ${DEFAULT_WIN32_WINNT:=0x601}
 : ${DEFAULT_MSVCRT:=ucrt}
-: ${MINGW_W64_VERSION:=ee9bd87644156c41072a11ad957d1e11831a72df}
+: ${MINGW_W64_VERSION:=44440eafbd82db5accf0d0adb7ae07caf405a816}
 
 CFGUARD_FLAGS="--enable-cfguard"
 

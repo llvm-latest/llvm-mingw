@@ -130,7 +130,7 @@ if [ "$(uname)" = "Darwin" ]; then
         WRAPPER_FLAGS="$WRAPPER_FLAGS -arch $ARCH"
     fi
 
-    : ${MACOS_REDIST_VERSION:=10.12}
+    : ${MACOS_REDIST_VERSION:=10.13}
     WRAPPER_FLAGS="$WRAPPER_FLAGS -mmacosx-version-min=$MACOS_REDIST_VERSION"
 fi
 

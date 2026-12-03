@@ -19,7 +19,7 @@ set -e
 . ./logging.sh
 
 : ${LLVM_REPOSITORY:=https://github.com/llvm/llvm-project.git}
-: ${LLVM_VERSION:=59ac9a287714722a0535f30f45fd11c28793d240}
+: ${LLVM_VERSION:=llvmorg-23.1.7}
 ASSERTS=OFF
 unset HOST
 BUILDDIR="build"
@@ -295,8 +295,9 @@ if [ -n "$HOST" ] && [ "$(uname)" != "Darwin" ]; then
         CMAKEFLAGS="$CMAKEFLAGS -DLLDB_PYTHON_EXE_RELATIVE_PATH=bin/python3.exe"
         CMAKEFLAGS="$CMAKEFLAGS -DLLDB_PYTHON_EXT_SUFFIX=$EXT_SUFFIX"
 
-        CMAKEFLAGS="$CMAKEFLAGS -DPython3_INCLUDE_DIRS=$PYTHON_INCLUDE_DIR"
-        CMAKEFLAGS="$CMAKEFLAGS -DPython3_LIBRARIES=$PYTHON_LIB"
+        CMAKEFLAGS="$CMAKEFLAGS -DPython3_EXECUTABLE=$(command -v python3)"
+        CMAKEFLAGS="$CMAKEFLAGS -DPython3_INCLUDE_DIR=$PYTHON_INCLUDE_DIR"
+        CMAKEFLAGS="$CMAKEFLAGS -DPython3_LIBRARY=$PYTHON_LIB"
     fi
 elif [ -n "$WITH_CLANG" ]; then
     # Build using clang and lld (from $PATH), rather than the system default
@@ -398,7 +399,7 @@ if [ "$(uname)" = "Darwin" ]; then
         CMAKEFLAGS="$CMAKEFLAGS -DCMAKE_SYSTEM_PROCESSOR=$ARCH"
     fi
 
-    : ${MACOS_REDIST_VERSION:=10.12}
+    : ${MACOS_REDIST_VERSION:=10.13}
     CMAKEFLAGS="$CMAKEFLAGS -DCMAKE_OSX_ARCHITECTURES=$ARCH_LIST"
     CMAKEFLAGS="$CMAKEFLAGS -DCMAKE_OSX_DEPLOYMENT_TARGET=$MACOS_REDIST_VERSION"
 fi
