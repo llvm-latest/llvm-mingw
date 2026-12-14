@@ -49,8 +49,6 @@ deb https://apt.llvm.org/resolute/ llvm-toolchain-resolute main
 deb http://apt.llvm.org/resolute/ llvm-toolchain-resolute-23 main
 EOF
     wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc
-
-    sudo apt-mark hold libssl-dev
 fi
 
 # Install apt-fast
