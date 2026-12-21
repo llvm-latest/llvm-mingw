@@ -14,6 +14,9 @@ __Add some missing features and several improvements.__
 - Linux (`x86_64` / `aarch64`): Enabled `zlib` and `zstd` supports for LLVM
 - CI: Using the latest toolchains for building
 - CI: Support for speedup building using `ccache`
+- Support for building for the native (host) target on Linux and macOS with
+  the same toolchain - usable as the system compiler, C++ builds included:
+  `./build-all.sh --native <target-dir>`
 
 LLVM MinGW
 ==========
@@ -94,6 +97,93 @@ a different version) - and likewise, if configure flags in the build-\*.sh
 scripts have changed, you might need to wipe the build directory under
 each project for the new configure options to be taken into use.
 
+Native (host) target
+--------------------
+
+The toolchain targets Windows, but the same installation can also build
+programs for the machine it runs on - Linux or macOS. Instead of the system
+gcc/clang, its own `clang`/`clang++` are used, with the toolchain's own
+compiler-rt runtimes, lld and libc++, so it can replace the system compiler:
+put `<prefix>/bin` first in `PATH` and build as usual. Only the operating
+system's own headers and libraries (the C library, the macOS SDK) are taken
+from the system.
+
+This is enabled when building from source with `--native`:
+
+    ./build-all.sh --native <target-dir>
+
+For an already installed toolchain, the same thing is done by the standalone
+scripts (run from the source checkout), and tested like this:
+
+    PATH=<prefix>/bin:$PATH ./build-compiler-rt.sh --native <prefix>
+    ./build-libcxx.sh --native <prefix>
+    ./build-openmp.sh --native <prefix>
+    ./install-wrappers.sh --native <prefix>
+    ./run-tests.sh --native <prefix>
+
+That test run also verifies that it is the toolchain's own libc++, libomp and
+sanitizer runtimes that get used, and not the ones of the host. The leak
+checker of ASan stops the world through ptrace, which doesn't work when the
+toolchain itself is emulated, e.g. when an aarch64 Linux toolchain is tested
+under qemu-user on an x86_64 host, which doesn't implement the PTRACE_ATTACH
+that it needs; the test run probes for that, skips the leak checks there and
+flags it as a warning (the address checks still run), so covering them needs
+running the tests on the target architecture itself.
+
+The runtimes and the libc++ for the host are installed into the toolchain
+itself, next to the ones for the Windows targets: on Linux/x86_64 this adds
+roughly 90 MB - about 70 MB of compiler-rt runtimes for the host (the
+sanitizers are the bulk of it), 20 MB of libc++, headers included, and about
+1 MB of libomp.
+
+No separate drivers are added; the existing `clang`/`clang++` in `bin` build
+for the host by default, as they always have. What `install-wrappers.sh
+--native` adds is a config file for the host triple
+(`<triple>-clang.cfg` and `<triple>-clang++.cfg`), which clang only reads when
+building for that triple - builds with the `<arch>-w64-mingw32-*` drivers are
+not affected. It points clang at what was just installed:
+
+- `-L<prefix>/lib` and an rpath there, so the bundled libc++ and libunwind are
+  used and found at runtime, and so that `-fopenmp` finds the bundled libomp;
+  `-I<prefix>/include` for its `omp.h`. On ELF, `-Wl,--disable-new-dtags`
+  makes it a `DT_RPATH` rather than the default `DT_RUNPATH`, so the
+  directories also are searched for the dependencies of the libraries found
+  there - the bundled libc++ needs the libunwind next to it.
+- An rpath to `lib/clang/<version>/lib/<linux|darwin>`, for the compiler-rt
+  runtimes, e.g. the shared ASan runtime.
+- `--ld-path=<prefix>/bin/ld.lld` on ELF, so that neither binutils nor gcc are
+  needed for linking.
+- `-stdlib=libc++` for C++, so that the same libc++, with the same downstream
+  changes, is used for native builds as for the cross builds - the host's
+  libstdc++ is not mixed in. A toolchain built from a patched LLVM/libc++
+  thus gets those extra features for native builds too.
+- `-rtlib=compiler-rt` and `--unwindlib=libunwind`, so that the low level
+  support and the unwinding come from the bundled compiler-rt and libunwind
+  rather than from the host's gcc.
+
+The rest of the runtime components are built for the host too, not only for
+the Windows targets: the whole compiler-rt, i.e. the sanitizers (ASan, UBSan,
+TSan, LSan, and the fuzzer and profile runtimes) and the builtins, plus
+libc++, libc++abi and libunwind. Only MSan is out of reach, as it needs the C
+library to be instrumented as well.
+
+For building against e.g. an older glibc than the host's, a sysroot can be
+pointed out when installing the config:
+
+    ./install-wrappers.sh --native --native-sysroot=<dir> <prefix>
+
+On macOS the bundled `ld64.lld` is not used - the system linker is, together
+with the libraries from the SDK - as that is the platform default. Building
+for the host there also needs the SDK to be pointed out, as clang only takes
+it from `-isysroot`, `--sysroot` or the `SDKROOT` environment variable (the
+system's `/usr/bin/clang` gets it from xcrun, which a direct invocation
+doesn't involve): either
+
+    export SDKROOT=$(xcrun --show-sdk-path)
+
+or install the config with the SDK of the Xcode installation to use:
+
+    ./install-wrappers.sh --native --native-sysroot=$(xcrun --show-sdk-path) <prefix>
 
 Building in MSYS2
 -----------------

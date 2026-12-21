@@ -87,6 +87,9 @@ while [ $# -gt 0 ]; do
     --llvm-only)
         LLVM_ONLY=1
         ;;
+    --native)
+        NATIVE=1
+        ;;
     --stage1)
         STAGE1=1
         LLVM_ARGS="$LLVM_ARGS --disable-lldb --disable-clang-tools-extra"
@@ -134,12 +137,20 @@ while [ $# -gt 0 ]; do
     shift
 done
 if [ -z "$PREFIX" ]; then
-    echo "$0 [--host-clang[=clang]] [--enable-asserts] [--disable-dylib] [--with-clang] [--use-linker=linker] [--thinlto] [--full-llvm] [--disable-lldb] [--disable-lldb-mi] [--disable-clang-tools-extra] [--host=triple] [--with-default-win32-winnt=0x601] [--with-default-msvcrt=ucrt] [--enable-cfguard|--disable-cfguard] [--no-runtimes] [--llvm-only] [--no-tools] [--wipe-runtimes] [--clean-runtimes] [--stage1] [--profile[=type]] [--pgo[=profile]] [--full-pgo[=type]] dest [pgo-dest]"
+    echo "$0 [--host-clang[=clang]] [--enable-asserts] [--disable-dylib] [--with-clang] [--use-linker=linker] [--thinlto] [--full-llvm] [--disable-lldb] [--disable-lldb-mi] [--disable-clang-tools-extra] [--host=triple] [--with-default-win32-winnt=0x601] [--with-default-msvcrt=ucrt] [--enable-cfguard|--disable-cfguard] [--no-runtimes] [--llvm-only] [--no-tools] [--wipe-runtimes] [--clean-runtimes] [--stage1] [--profile[=type]] [--pgo[=profile]] [--full-pgo[=type]] [--native] dest [pgo-dest]"
     exit 1
 fi
 if [ -n "$PREFIX_PGO" ] && [ -z "$PGO" ] && [ -z "$FULL_PGO" ]; then
     echo Unrecognized parameter $PREFIX_PGO
     exit 1
+fi
+if [ -n "$NATIVE" ]; then
+    case $(uname) in
+    MINGW*)
+        echo "warning: --native is only supported on Linux and macOS; ignoring it" 1>&2
+        NATIVE=
+        ;;
+    esac
 fi
 
 if [ -z "$STAGE1" ] && [ -z "$INSTRUMENTATION" ]; then
@@ -276,3 +287,13 @@ fi
 ./build-mingw-w64-libraries.sh $PREFIX $CFGUARD_ARGS
 ./build-compiler-rt.sh $PREFIX --build-sanitizers # CFGUARD_ARGS intentionally omitted
 ./build-openmp.sh $PREFIX $CFGUARD_ARGS
+if [ -n "$NATIVE" ]; then
+    # The runtimes, the libc++, the OpenMP runtime and the configuration for
+    # the host itself, so that the toolchain also can build for the machine it
+    # is running on. The config is installed last, as it makes clang prefer
+    # the libc++ built here.
+    PATH=$PREFIX/bin:$PATH ./build-compiler-rt.sh --native $PREFIX
+    ./build-libcxx.sh --native $PREFIX
+    ./build-openmp.sh --native $PREFIX
+    ./install-wrappers.sh --native $PREFIX
+fi

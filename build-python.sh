@@ -18,6 +18,9 @@ set -e
 
 : ${LIBFFI_VERSION:=master}
 : ${PYTHON_VERSION:=v3.14.11}
+# The fork's mingw-v3.14.5 branch is behind this commit, which brings support
+# for OpenSSL 4.0 (Modules/_ssl_data_40.h); pin it rather than a branch, so
+# that all builds agree on the version and actually get that support.
 : ${PYTHON_VERSION_MINGW:=fbce73072c3bc1f4a60539b675c9cbed69b0ce40}
 
 unset HOST

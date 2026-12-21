@@ -20,6 +20,7 @@ set -e
 
 unset HOST
 unset HOST_CLANG
+unset NATIVE
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -31,6 +32,12 @@ while [ $# -gt 0 ]; do
     --host=*)
         HOST="${1#*=}"
         ;;
+    --native)
+        NATIVE=1
+        ;;
+    --native-sysroot=*)
+        NATIVE_SYSROOT=${1#*=}
+        ;;
     *)
         PREFIX="$1"
         ;;
@@ -38,11 +45,77 @@ while [ $# -gt 0 ]; do
     shift
 done
 if [ -z "$PREFIX" ]; then
-    echo $0 [--host=triple] [--host-clang[=clang]] dest
+    echo $0 [--host=triple] [--host-clang[=clang]] [--native [--native-sysroot=dir]] dest
     exit 1
 fi
 mkdir -p "$PREFIX"
 PREFIX="$(cd "$PREFIX" && pwd)"
+
+if [ -n "$NATIVE" ]; then
+    # The toolchain itself builds for the host as well, once the runtimes and
+    # the libc++ for the host are installed (build-compiler-rt.sh --native and
+    # build-libcxx.sh --native). Point clang at them in a config file for the
+    # host triple; a config file for a triple is only read when building for
+    # that triple, so the builds for the other targets are left alone.
+    if [ ! -x "$PREFIX/bin/clang" ]; then
+        echo "error: $PREFIX doesn't look like an installed toolchain" 1>&2
+        exit 1
+    fi
+    NATIVE_TRIPLE=$("$PREFIX/bin/clang" -print-target-triple)
+
+    # The libc++ and libunwind are installed in $PREFIX/lib, aside from the
+    # host; use DT_RPATH rather than the DT_RUNPATH default on ELF, so that the
+    # directories are searched for the dependencies of the libraries found
+    # there as well - the bundled libc++ needs the libunwind next to it.
+    case $(uname) in
+    Darwin)
+        NATIVE_RESLIB=darwin
+        NATIVE_DTAGS=
+        ;;
+    *)
+        NATIVE_RESLIB=linux
+        NATIVE_DTAGS=-Wl,--disable-new-dtags
+        ;;
+    esac
+
+    # The compiler-rt runtimes are in the resource directory, e.g. the shared
+    # ASan runtime, which needs to be found at runtime; the OpenMP runtime
+    # lives in $PREFIX/lib along with the libc++, hence the -L and rpath above.
+    native_cfg() {
+        # The OpenMP header is installed in $PREFIX/include.
+        echo "-I$PREFIX/include"
+        echo "-L$PREFIX/lib"
+        echo "-Wl,-rpath,$PREFIX/lib"
+        if [ -n "$NATIVE_DTAGS" ]; then
+            # Use the bundled runtimes, also the low level bits, rather than
+            # the ones belonging to the host's gcc. The unwinder is part of
+            # them too; the sanitizer runtimes do use it, also for plain C.
+            echo "-rtlib=compiler-rt"
+            echo "--unwindlib=libunwind"
+            echo "$NATIVE_DTAGS"
+            # Use the bundled lld, so that neither gcc nor binutils are needed
+            # for building for the host.
+            if [ -x "$PREFIX/bin/ld.lld" ]; then
+                echo "--ld-path=$PREFIX/bin/ld.lld"
+            fi
+        fi
+        for dir in "$PREFIX"/lib/clang/*/lib/$NATIVE_RESLIB; do
+            if [ -d "$dir" ]; then
+                echo "-Wl,-rpath,$dir"
+            fi
+        done
+        if [ -n "$NATIVE_SYSROOT" ]; then
+            echo "--sysroot=$NATIVE_SYSROOT"
+        fi
+    }
+    native_cfg > "$PREFIX/bin/$NATIVE_TRIPLE-clang.cfg"
+    native_cfg > "$PREFIX/bin/$NATIVE_TRIPLE-clang++.cfg"
+    # Prefer the bundled libc++ over the host's C++ library.
+    echo "-stdlib=libc++" >> "$PREFIX/bin/$NATIVE_TRIPLE-clang++.cfg"
+
+    echo "Installed the native build config in $PREFIX/bin"
+    exit 0
+fi
 
 : ${ARCHS:=${TOOLCHAIN_ARCHS-i686 x86_64 armv7 aarch64 arm64ec}}
 : ${TARGET_OSES:=${TOOLCHAIN_TARGET_OSES-mingw32 mingw32uwp}}

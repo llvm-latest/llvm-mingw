@@ -35,13 +35,15 @@ while [ $# -gt 0 ]; do
         CFGUARD_CFLAGS="-mguard=cf"
     elif [ "$1" = "--disable-cfguard" ]; then
         CFGUARD_CFLAGS=
+    elif [ "$1" = "--native" ]; then
+        NATIVE=1
     else
         PREFIX="$1"
     fi
     shift
 done
 if [ -z "$PREFIX" ]; then
-    echo "$0 [--disable-shared] [--disable-static] [--enable-cfguard|--disable-cfguard] dest"
+    echo "$0 [--disable-shared] [--disable-static] [--enable-cfguard|--disable-cfguard] [--native] dest"
     exit 1
 fi
 
@@ -51,6 +53,11 @@ PREFIX="$(cd "$PREFIX" && pwd)"
 export PATH="$PREFIX/bin:$PATH"
 
 : ${ARCHS:=${TOOLCHAIN_ARCHS-i686 x86_64 armv7 aarch64 arm64ec}}
+
+if [ -n "$NATIVE" ]; then
+    # Only the runtimes for the host are built; see the end of this script.
+    ARCHS=
+fi
 
 if [ ! -d llvm-project/libunwind ] || [ -n "$SYNC" ]; then
     CHECKOUT_ONLY=1 ./build-llvm.sh
@@ -149,3 +156,61 @@ for arch in $ARCHS; do
     cmake --install .
     cd ..
 done
+
+if [ -n "$NATIVE" ]; then
+    # The runtimes for the host itself, installed into the toolchain
+    # ($PREFIX/include/c++/v1 and $PREFIX/lib), so that the toolchain's clang
+    # can also build C++ programs for the machine it runs on. The clang picks
+    # them up through the config file that install-wrappers.sh --native
+    # installs, so build that after this.
+    if [ ! -x "$PREFIX/bin/clang++" ]; then
+        echo "error: $PREFIX doesn't look like an installed toolchain" 1>&2
+        exit 1
+    fi
+    [ -z "$CLEAN" ] || rm -rf build-native
+    mkdir -p build-native
+    cd build-native
+    [ -n "$NO_RECONF" ] || rm -rf CMake*
+
+    # On macOS the unwinder is part of the operating system, and libc++
+    # uses it directly; elsewhere the toolchain's own libunwind is used.
+    case $(uname) in
+    Darwin)
+        NATIVE_RUNTIMES="libcxx;libcxxabi"
+        NATIVE_UNWINDER_FLAGS="-DLIBCXXABI_USE_LLVM_UNWINDER=OFF"
+        NATIVE_LIBUNWIND_FLAGS=
+        ;;
+    *)
+        NATIVE_RUNTIMES="libunwind;libcxxabi;libcxx"
+        NATIVE_UNWINDER_FLAGS="-DLIBCXXABI_USE_LLVM_UNWINDER=ON"
+        NATIVE_LIBUNWIND_FLAGS="-DLIBUNWIND_USE_COMPILER_RT=TRUE -DLIBUNWIND_ENABLE_SHARED=$BUILD_SHARED -DLIBUNWIND_ENABLE_STATIC=$BUILD_STATIC"
+        ;;
+    esac
+
+    cmake \
+        ${CMAKE_GENERATOR+-G} "$CMAKE_GENERATOR" \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_INSTALL_PREFIX="$PREFIX" \
+        -DCMAKE_C_COMPILER="$PREFIX/bin/clang" \
+        -DCMAKE_CXX_COMPILER="$PREFIX/bin/clang++" \
+        -DCMAKE_AR="$PREFIX/bin/llvm-ar" \
+        -DCMAKE_RANLIB="$PREFIX/bin/llvm-ranlib" \
+        -DLLVM_ENABLE_RUNTIMES="$NATIVE_RUNTIMES" \
+        $NATIVE_LIBUNWIND_FLAGS \
+        -DLIBCXX_USE_COMPILER_RT=ON \
+        -DLIBCXX_ENABLE_SHARED=$BUILD_SHARED \
+        -DLIBCXX_ENABLE_STATIC=$BUILD_STATIC \
+        -DLIBCXX_ENABLE_STATIC_ABI_LIBRARY=TRUE \
+        -DLIBCXX_CXX_ABI=libcxxabi \
+        -DLIBCXX_INCLUDE_TESTS=FALSE \
+        -DLIBCXX_INSTALL_MODULES=OFF \
+        -DLIBCXX_ENABLE_ABI_LINKER_SCRIPT=FALSE \
+        -DLIBCXXABI_USE_COMPILER_RT=ON \
+        $NATIVE_UNWINDER_FLAGS \
+        -DLIBCXXABI_ENABLE_SHARED=OFF \
+        $CMAKEFLAGS \
+        ..
+
+    cmake --build . ${CORES:+-j${CORES}}
+    cmake --install .
+fi

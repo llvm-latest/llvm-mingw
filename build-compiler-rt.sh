@@ -116,6 +116,13 @@ if [ -h "$CLANG_RESOURCE_DIR/include" ]; then
 fi
 
 if [ -n "$NATIVE" ]; then
+    # Ask the toolchain what it builds for by default, rather than relying on
+    # what the build machine looks like: when the toolchain runs under
+    # emulation (an aarch64 toolchain on an x86_64 builder), cmake would
+    # otherwise take the architecture of the build machine, and build and name
+    # the runtimes for that one.
+    NATIVE_TRIPLE=$("$PREFIX/bin/clang" -print-target-triple)
+
     [ -z "$CLEAN" ] || rm -rf build-native
     mkdir -p build-native
     cd build-native
@@ -126,6 +133,10 @@ if [ -n "$NATIVE" ]; then
         -DCMAKE_INSTALL_PREFIX="$CLANG_RESOURCE_DIR" \
         -DCMAKE_C_COMPILER=clang \
         -DCMAKE_CXX_COMPILER=clang++ \
+        -DCOMPILER_RT_DEFAULT_TARGET_ONLY=TRUE \
+        -DCMAKE_C_COMPILER_TARGET=$NATIVE_TRIPLE \
+        -DCMAKE_CXX_COMPILER_TARGET=$NATIVE_TRIPLE \
+        -DCMAKE_ASM_COMPILER_TARGET=$NATIVE_TRIPLE \
         -DLLVM_CONFIG_PATH="" \
         -DCOMPILER_RT_USE_LIBCXX=OFF \
         $CMAKEFLAGS \

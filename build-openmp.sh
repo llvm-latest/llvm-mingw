@@ -28,6 +28,9 @@ while [ $# -gt 0 ]; do
     --disable-cfguard)
         CFGUARD_CFLAGS=
         ;;
+    --native)
+        NATIVE=1
+        ;;
     *)
         PREFIX="$1"
         ;;
@@ -35,7 +38,7 @@ while [ $# -gt 0 ]; do
     shift
 done
 if [ -z "$PREFIX" ]; then
-    echo "$0 [--enable-cfguard|--disable-cfguard] dest"
+    echo "$0 [--enable-cfguard|--disable-cfguard] [--native] dest"
     exit 1
 fi
 
@@ -45,6 +48,11 @@ PREFIX="$(cd "$PREFIX" && pwd)"
 export PATH="$PREFIX/bin:$PATH"
 
 : ${ARCHS:=${TOOLCHAIN_ARCHS-i686 x86_64 armv7 aarch64 arm64ec}}
+
+if [ -n "$NATIVE" ]; then
+    # Only the runtime for the host is built; see the end of this script.
+    ARCHS=
+fi
 
 if [ ! -d llvm-project/openmp ] || [ -n "$SYNC" ]; then
     CHECKOUT_ONLY=1 ./build-llvm.sh
@@ -121,3 +129,51 @@ for arch in $ARCHS; do
     rm -f $PREFIX/$arch-w64-mingw32/lib/*iomp5md*
     cd ..
 done
+
+if [ -n "$NATIVE" ]; then
+    # The OpenMP runtime for the host itself, installed into the toolchain
+    # ($PREFIX/lib/libomp, $PREFIX/include/omp.h), so that -fopenmp works for
+    # native builds too. The runtime is written in C++, and is built with the
+    # bundled libc++, so that the host's libstdc++ isn't pulled in.
+    # The search path and the rpath are only meaningful when linking; keeping
+    # them out of the compile flags as well avoids clang warning about unused
+    # command line arguments for every single object file.
+    NATIVE_CXXFLAGS="-stdlib=libc++"
+    NATIVE_LDFLAGS="-L$PREFIX/lib -Wl,-rpath,$PREFIX/lib"
+
+    # Keyed off the target of the toolchain, not off the machine running the
+    # build - this may be an aarch64 toolchain run under emulation.
+    case $("$PREFIX/bin/clang" -print-target-triple) in
+    x86_64-*)
+        CMAKEFLAGS="$CMAKEFLAGS -DLIBOMP_ASMFLAGS=-m64"
+        ;;
+    esac
+
+    [ -z "$CLEAN" ] || rm -rf build-native
+    mkdir -p build-native
+    cd build-native
+    [ -n "$NO_RECONF" ] || rm -rf CMake*
+    # LIBOMP_OMPD_SUPPORT, the debugger support for the runtime itself, needs
+    # the LLVM headers; leave it out.
+    cmake \
+        ${CMAKE_GENERATOR+-G} "$CMAKE_GENERATOR" \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_INSTALL_PREFIX="$PREFIX" \
+        -DCMAKE_C_COMPILER="$PREFIX/bin/clang" \
+        -DCMAKE_CXX_COMPILER="$PREFIX/bin/clang++" \
+        -DCMAKE_AR="$PREFIX/bin/llvm-ar" \
+        -DCMAKE_RANLIB="$PREFIX/bin/llvm-ranlib" \
+        -DLLVM_ENABLE_RUNTIMES="openmp" \
+        -DLIBOMP_ENABLE_SHARED=TRUE \
+        -DLIBOMP_OMPD_SUPPORT=OFF \
+        -DCMAKE_CXX_FLAGS_INIT="$NATIVE_CXXFLAGS" \
+        -DCMAKE_EXE_LINKER_FLAGS_INIT="$NATIVE_LDFLAGS" \
+        -DCMAKE_SHARED_LINKER_FLAGS_INIT="$NATIVE_LDFLAGS" \
+        -DCMAKE_MODULE_LINKER_FLAGS_INIT="$NATIVE_LDFLAGS" \
+        $CMAKEFLAGS \
+        ..
+    cmake --build . ${CORES:+-j${CORES}}
+    cmake --install .
+    rm -f "$PREFIX"/lib/*iomp5*
+    cd ..
+fi
