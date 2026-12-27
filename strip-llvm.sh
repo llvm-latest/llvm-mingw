@@ -29,6 +29,9 @@ while [ $# -gt 0 ]; do
     --release-build)
         RELEASE_BUILD=1
         ;;
+    --native)
+        NATIVE=1
+        ;;
     *)
         PREFIX="$1"
         ;;
@@ -87,7 +90,7 @@ esac
 echo "===== Stripping LLVM ====="
 
 cd bin
-for i in amdgpu-arch bugpoint c-index-test clang-* clangd clangd-* darwin-debug diagtool dsymutil find-all-symbols git-clang-format hmaptool ld64.lld* llc lldb-* lli llvm-* modularize nvptx-arch obj2yaml offload-arch opt pp-trace sancov sanstats scan-build scan-view split-file verify-uselistorder wasm-ld yaml2* libclang.dll *LTO.dll *Remarks.dll *.bat; do
+for i in amdgpu-arch bugpoint c-index-test clang-* clangd clangd-* darwin-debug diagtool dsymutil find-all-symbols git-clang-format hmaptool ld64.lld* llc lldb-* lli llvm-* modularize nvptx-arch obj2yaml offload-arch opt pp-trace sancov sanstats scan-build scan-view split-file verify-uselistorder wasm-ld yaml2* libclang.dll *Remarks.dll *.bat; do
     basename=$i
     if [ -n "$EXEEXT" ]; then
         # Some in the list are expanded globs, some are plain names we list.
@@ -127,10 +130,20 @@ for i in amdgpu-arch bugpoint c-index-test clang-* clangd clangd-* darwin-debug 
             rm -f $i
         fi
         ;;
-    llvm-ar|llvm-cvtres|llvm-dlltool|llvm-nm|llvm-objdump|llvm-ranlib|llvm-rc|llvm-readobj|llvm-strings|llvm-pdbutil|llvm-objcopy|llvm-strip|llvm-cov|llvm-profdata|llvm-addr2line|llvm-symbolizer|llvm-wrapper|llvm-windres|llvm-ml|llvm-readelf|llvm-size|llvm-cxxfilt|llvm-lib)
+    llvm-ar|llvm-cvtres|llvm-dlltool|llvm-nm|llvm-objdump|llvm-ranlib|llvm-rc|llvm-readobj|llvm-strings|llvm-pdbutil|llvm-objcopy|llvm-strip|llvm-cov|llvm-profdata|llvm-addr2line|llvm-symbolizer|llvm-wrapper|llvm-windres|llvm-ml|llvm-readelf|llvm-size|llvm-cxxfilt|llvm-lib|llvm-config)
         ;;
-    ld64.lld|wasm-ld)
-        if [ -e $i ]; then
+    # The LTO library has to stay: mold and lld load it to link -flto objects,
+    # both for the MinGW targets and, with a native toolchain, for the host.
+    *LTO.dll)
+        ;;
+    ld64.lld|wasm-ld|dsymutil)
+        # Keep ld64.lld in a native toolchain: the Mach-O targets it links are
+        # built with the host tools there, and mold has no Mach-O frontend.
+        # dsymutil likewise belongs to developing for the host on macOS, where
+        # the debug information of a binary is collected into its .dSYM.
+        if [ -n "$NATIVE" ] && [ "$basename" != "wasm-ld" ]; then
+            :
+        elif [ -e $i ]; then
             remove_with_log $i
         fi
         ;;
@@ -221,6 +234,11 @@ done
 for i in *.so* *.dylib* cmake; do
     case $i in
     libclang.so*|libclang.dylib*|libclang-cpp*|liblldb*|libLLVM*)
+        ;;
+    # Link time optimization is part of building for the host with this
+    # toolchain as well; the system linker on macOS needs libLTO.dylib, and
+    # the plugin and the driver based LTO need it on the other platforms.
+    libLTO.so*|libLTO.dylib*|LTO.dll)
         ;;
     LLVMgold*)
         ;;

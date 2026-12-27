@@ -9,6 +9,7 @@
 /libffi
 /cpython*
 /python-native
+/test/native-tests
 /toolchain
 /zlib-ng
 /zstd

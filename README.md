@@ -14,6 +14,9 @@ __Add some missing features and several improvements.__
 - Linux (`x86_64` / `aarch64`): Enabled `zlib` and `zstd` supports for LLVM
 - CI: Using the latest toolchains for building
 - CI: Support for speedup building using `ccache`
+- Support for building for the native (host) target on Linux and macOS with
+  the same toolchain - usable as the system compiler, C++ builds included:
+  `./build-all.sh --native <target-dir>`
 
 LLVM MinGW
 ==========
@@ -93,6 +96,106 @@ different version (if the build scripts have been updated to prefer
 a different version) - and likewise, if configure flags in the build-\*.sh
 scripts have changed, you might need to wipe the build directory under
 each project for the new configure options to be taken into use.
+
+Native (host) target
+--------------------
+
+The same installation can also build for the machine it runs on - Linux or
+macOS - with its own `clang`/`clang++` and its own compiler-rt, lld, libc++
+and libomp, so that it can replace the system compiler: put `<prefix>/bin`
+first in `PATH` and build as usual. Of the system, only the C library and, on
+macOS, the SDK are used.
+
+With `--native`, this is built along with the rest:
+
+    ./build-all.sh --native <target-dir>
+
+For an already installed toolchain, the same is done with the standalone
+scripts, and tested, like this:
+
+    PATH=<prefix>/bin:$PATH ./build-compiler-rt.sh --native <prefix>
+    ./build-libcxx.sh --native <prefix>
+    ./build-openmp.sh --native <prefix>
+    ./install-wrappers.sh --native <prefix>
+    ./run-tests.sh --native <prefix>
+
+The runtimes and the libc++ for the host are installed next to the ones for
+the Windows targets, adding roughly 90 MB on Linux/x86_64: about 70 MB of
+compiler-rt (the sanitizers are the bulk of it), 20 MB of libc++ with its
+headers, and 1 MB of libomp. Everything that is built for the Windows targets
+is built for the host as well, except MSan, which needs an instrumented C
+library.
+
+No separate drivers are added; the existing `clang`/`clang++` build for the
+host by default. What `install-wrappers.sh --native` adds is a config file for
+the host triple (`<triple>-clang.cfg` and `<triple>-clang++.cfg`), which is only
+read when building for that triple, so builds with the `<arch>-w64-mingw32-*`
+drivers are not affected, and a wrapper that `clang`, `clang++`, `cc`, `c99`
+and `c11` are installed as. The two together point clang at what was just
+installed, and keep the host's C++ library and gcc out.
+
+The paths of the toolchain are in the wrapper, not in the config file, because
+clang reads the paths of a config file as they were when the toolchain was
+built: unpack the release somewhere else and every path in it points at the
+build machine. The wrapper works them out from where it runs, so a toolchain
+that is moved keeps working, and the config file holds only what doesn't name a
+path.
+
+- `-L<toolchain>/lib` and the rpath `$ORIGIN/../lib` (`@loader_path/../lib` on
+  macOS), so that the bundled libc++ (and libunwind) are used and found at
+  runtime wherever the toolchain and the program end up, and
+  `-I<toolchain>/include` for `omp.h`. On ELF, `-Wl,--disable-new-dtags` in the
+  config file makes it a `DT_RPATH`, so that the dependencies of the libraries
+  found there are searched there too; the rpath of the resource directory is
+  added as well, for the shared ASan runtime.
+- `-nostdinc++` with `-isystem <toolchain>/include/c++/v1`, so that exactly the
+  bundled libc++ headers are used - `-stdlib=libc++` alone would take the
+  headers that come with the compiler, which on macOS are the SDK's, i.e. of
+  the libc++ of the OS, and those don't match the bundled library. On ELF,
+  `-stdlib=libc++` is added in the config file as well, to link the bundled
+  libc++ instead of the libstdc++ of the host.
+- `--sysroot`, for the sysroot named when installing the config, or else for one
+  that the toolchain carries in `<triple>` (a directory marked with
+  `.glibc-version`).
+
+None of them are added to a compile that names another target, such as
+`clang --target=x86_64-w64-mingw32`: the configuration of that target applies
+then, and the flags of the host one would only get in the way.
+- `-rtlib=compiler-rt` and `--unwindlib=libunwind` in the config file, and
+  `--ld-path=ld.lld` on ELF - by name, which clang resolves next to itself - so
+  that neither the host's gcc nor binutils are needed for linking.
+- On macOS, `-mmacosx-version-min=<MACOS_REDIST_VERSION>` (default 11.0, the
+  oldest macOS that libc++ supports); the runtimes for the host are built with
+  the same value, so that they don't raise the minimum version of the programs.
+  The bundled libc++ is linked statically there, as the libc++ of the OS is
+  used by the system frameworks, and a second one would be loaded alongside it.
+
+The test run verifies that the bundled libc++, libomp and sanitizers are the
+ones that get used, the C++ headers included. Its leak checks need a working
+ptrace, which neither macOS nor qemu-user (for e.g. an aarch64 Linux toolchain
+on an x86_64 host) provides; where that doesn't work, the leak checks are
+skipped and flagged as a warning, and the address checks still run.
+
+For building against another glibc than the host's, point out its sysroot when
+installing the config:
+
+    ./install-wrappers.sh --native --native-sysroot=<dir> <prefix>
+
+A toolchain that already carries the sysroot of an old glibc in `<triple>` needs
+no option for it; the wrapper picks that up on its own.
+
+On macOS, clang takes the SDK only from `-isysroot`, `--sysroot` or the
+`SDKROOT` environment variable (the system's `/usr/bin/clang` gets it from
+xcrun, which a direct invocation doesn't involve), so either
+
+    export SDKROOT=$(xcrun --show-sdk-path)
+
+or install the config with the SDK of the Xcode installation to use:
+
+    ./install-wrappers.sh --native --native-sysroot=$(xcrun --show-sdk-path) <prefix>
+
+The bundled `ld64.lld` is not used on macOS; the system linker is, together
+with the libraries from the SDK, as that is the platform default.
 
 
 Building in MSYS2

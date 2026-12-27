@@ -202,6 +202,24 @@ jobs:
         run: |
           ./test-libcxx-module.sh $(pwd)/install/llvm-mingw
           ./run-tests.sh $(pwd)/install/llvm-mingw
+      # Let the toolchain also build for the machine it is running on, using
+      # its own compiler-rt, lld and libc++.
+      - name: Build the native target
+        run: |
+          PREFIX=$(pwd)/install/llvm-mingw
+          PATH=$PREFIX/bin:$PATH ./build-compiler-rt.sh --native $PREFIX
+          ./build-libcxx.sh --native $PREFIX
+          ./build-openmp.sh --native $PREFIX
+          ./install-wrappers.sh --native $PREFIX
+      - name: Run the native tests
+        run: ./run-tests.sh --native $(pwd)/install/llvm-mingw
+      - name: Report the size of the native target
+        run: |
+          PREFIX=$(pwd)/install/llvm-mingw
+          du -sh $PREFIX/include/c++/v1 $PREFIX/lib/libc++* \
+                 $PREFIX/lib/libunwind* $PREFIX/lib/libomp* \
+                 $PREFIX/lib/clang/*/lib/linux || true
+          du -sm $PREFIX
       - name: Pack toolchain
         env:
           TAG: ${{needs.prepare.outputs.TAG}}
@@ -266,6 +284,32 @@ jobs:
           sudo apt-get install -qy libc6-arm64-cross libstdc++6-arm64-cross
           QEMU_LD_PREFIX=/usr/aarch64-linux-gnu ./test-libcxx-module.sh $(pwd)/install/llvm-mingw
           QEMU_LD_PREFIX=/usr/aarch64-linux-gnu ./run-tests.sh $(pwd)/install/llvm-mingw
+      # The toolchain here runs on aarch64 Linux, so its native target is the
+      # aarch64 Linux host itself. Build and run it under qemu-user; clang
+      # finds the headers and libraries of the host through the aarch64 GCC
+      # installation that was installed above (with its own paths, rather
+      # than through an explicit --sysroot, as that would be applied to the
+      # absolute paths within the Debian libc linker scripts once more).
+      - name: Build the native target
+        env:
+          QEMU_LD_PREFIX: /usr/aarch64-linux-gnu
+        run: |
+          PREFIX=$(pwd)/install/llvm-mingw
+          PATH=$PREFIX/bin:$PATH ./build-compiler-rt.sh --native $PREFIX
+          ./build-libcxx.sh --native $PREFIX
+          ./build-openmp.sh --native $PREFIX
+          ./install-wrappers.sh --native $PREFIX
+      - name: Run the native tests
+        env:
+          QEMU_LD_PREFIX: /usr/aarch64-linux-gnu
+        run: ./run-tests.sh --native $(pwd)/install/llvm-mingw
+      - name: Report the size of the native target
+        run: |
+          PREFIX=$(pwd)/install/llvm-mingw
+          du -sh $PREFIX/include/c++/v1 $PREFIX/lib/libc++* \
+                 $PREFIX/lib/libunwind* $PREFIX/lib/libomp* \
+                 $PREFIX/lib/clang/*/lib/linux || true
+          du -sm $PREFIX
       - name: Pack toolchain
         env:
           TAG: ${{needs.prepare.outputs.TAG}}
@@ -416,6 +460,23 @@ jobs:
         run: |
           ./test-libcxx-module.sh $(pwd)/install/llvm-mingw
           ./run-tests.sh $(pwd)/install/llvm-mingw
+      # Let the toolchain also build for the machine it is running on, using
+      # its own compiler-rt, lld and libc++.
+      - name: Build the native target
+        run: |
+          PREFIX=$(pwd)/install/llvm-mingw
+          PATH=$PREFIX/bin:$PATH ./build-compiler-rt.sh --native $PREFIX
+          ./build-libcxx.sh --native $PREFIX
+          ./build-openmp.sh --native $PREFIX
+          ./install-wrappers.sh --native $PREFIX
+      - name: Run the native tests
+        run: ./run-tests.sh --native $(pwd)/install/llvm-mingw
+      - name: Report the size of the native target
+        run: |
+          PREFIX=$(pwd)/install/llvm-mingw
+          du -sh $PREFIX/include/c++/v1 $PREFIX/lib/libc++* \
+                 $PREFIX/lib/libunwind* $PREFIX/lib/clang/*/lib/darwin || true
+          du -sm $PREFIX
       - name: Pack toolchain
         env:
           TAG: ${{needs.prepare.outputs.TAG}}

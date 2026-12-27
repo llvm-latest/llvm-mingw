@@ -20,13 +20,231 @@ echo ==============================
 
 set -ex
 
-if [ $# -lt 1 ]; then
-    echo $0 dest
+while [ $# -gt 0 ]; do
+    case "$1" in
+    --native)
+        NATIVE_ONLY=1
+        ;;
+    *)
+        PREFIX="$1"
+        ;;
+    esac
+    shift
+done
+if [ -z "$PREFIX" ]; then
+    echo $0 [--native] dest
     exit 1
 fi
-PREFIX="$1"
 PREFIX="$(cd "$PREFIX" && pwd)"
 export PATH=$PREFIX/bin:$PATH
+
+if [ -n "$NATIVE_ONLY" ]; then
+    # Test the native (host) target only: build and run a handful of the tests
+    # below with the native-* drivers, i.e. for the machine we're running on.
+    if [ ! -x "$PREFIX/bin/clang" ]; then
+        echo "error: $PREFIX doesn't look like an installed toolchain" 1>&2
+        exit 1
+    fi
+
+    # Build or run one of the tests below, reporting the one that failed; in
+    # CI, also as an annotation, which is visible without the (login-only) log.
+    run_native() {
+        rc=0
+        "$@" || rc=$?
+        if [ $rc -ne 0 ]; then
+            # A binary that dies before printing anything is usually about the
+            # libraries it was linked against, so show those too.
+            if [ "$(uname)" = "Darwin" ] && [ -x "$1" ]; then
+                echo "--- otool -L $1:" 1>&2
+                otool -L "$1" 1>&2 || true
+            fi
+            echo "error: $* failed with exit code $rc" 1>&2
+            if [ -n "$GITHUB_ACTIONS" ]; then
+                printf "::error::%s failed with exit code %d\n" "$*" $rc 1>&2
+            fi
+            exit $rc
+        fi
+    }
+
+    rm -rf test/native-tests
+    mkdir -p test/native-tests
+    cd test/native-tests
+
+    if [ "$(uname)" = "Darwin" ] && [ -z "$SDKROOT" ]; then
+        # The system's own clang is a wrapper that gets the SDK from xcrun;
+        # clang itself only looks at -isysroot, --sysroot or SDKROOT.
+        SDKROOT=$(xcrun --show-sdk-path 2> /dev/null) || SDKROOT=
+        export SDKROOT
+    fi
+
+    # Whether the binaries that the toolchain builds run here as they are, or
+    # have to be emulated - e.g. an aarch64 toolchain on an x86_64 builder, run
+    # under qemu. That matters for the sanitizer checks below.
+    [ -n "$EMULATED" ] ||
+        [ "$(uname -m)" = "$("$PREFIX/bin/clang" -dumpmachine | cut -d - -f 1)" ] ||
+        EMULATED=1
+
+    # Plain C, and C++ with exceptions and thread local variables, built for
+    # the host and run directly.
+    run_native "$PREFIX/bin/clang" ../hello.c -o hello
+    run_native ./hello
+
+    run_native "$PREFIX/bin/clang++" ../hello-cpp.cpp -o hello-cpp
+    run_native ./hello-cpp
+
+    run_native "$PREFIX/bin/clang++" ../hello-exception.cpp -o hello-exception
+    run_native ./hello-exception
+
+    # The sanitizers come from the toolchain's own compiler-rt, built for the
+    # host just like for the Windows targets - and must actually catch errors.
+    # They can be run here too, unless the binaries are emulated: ASan takes
+    # the size of the address space from where it happens to start, while
+    # qemu-user places the program and its stack where its own emulation wants
+    # them, so the two disagree and it aborts depending on the addresses that
+    # the run got; LeakSanitizer additionally stops the world by having a
+    # tracer child attach to the threads of the process with ptrace, which
+    # qemu-user doesn't implement either. Build the tests everywhere, but run
+    # them only where this works; where it doesn't, say so, and flag it in the
+    # CI log, instead of quietly testing less than what it looks like.
+    run_native "$PREFIX/bin/clang" -fsanitize=address ../leak.c -o leak-probe
+    run_native "$PREFIX/bin/clang" -fsanitize=address ../hello.c -o hello-asan
+    run_native "$PREFIX/bin/clang" -fsanitize=address ../bufferoverflow.c -o bufferoverflow
+    run_native "$PREFIX/bin/clang" -fsanitize=undefined -fno-sanitize-recover=undefined \
+        ../ubsan.c -o ubsan
+
+    # Leak detection is on by default on ELF, but off on macOS, where the
+    # sanitizers ship with the OS; the runtime supports it there as well, so it
+    # is asked for explicitly.
+    ASAN_ENV="env ASAN_OPTIONS=detect_leaks=1"
+    if [ -n "$EMULATED" ]; then
+        ASAN_ENV="env ASAN_OPTIONS=detect_leaks=0"
+        msg="the sanitizer checks are skipped, as the sanitizers can't be used when the binaries are emulated (qemu-user doesn't reproduce the address space layout that they need, nor implement ptrace) - they are only covered when the tests run on the target machine itself"
+        echo "warning: $msg" 1>&2
+        [ -z "$GITHUB_ACTIONS" ] ||
+            echo "::warning title=Sanitizer checks not covered::$msg"
+    else
+        if ! $ASAN_ENV ./leak-probe 2>&1 | grep -q "LeakSanitizer: detected memory leaks"; then
+            echo "error: LeakSanitizer didn't report the probed leak" 1>&2
+            exit 1
+        fi
+
+        run_native $ASAN_ENV ./hello-asan
+
+        if $ASAN_ENV ./bufferoverflow 1 2>&1 | grep -q "ERROR: AddressSanitizer"; then
+            :
+        else
+            echo "error: -fsanitize=address didn't report the expected error" 1>&2
+            exit 1
+        fi
+
+        if ./ubsan test; then
+            echo "error: -fsanitize=undefined didn't report the expected error" 1>&2
+            exit 1
+        fi
+    fi
+
+    # The OpenMP runtime is built for the host as well (libomp in $PREFIX/lib).
+    # Its affinity detection asserts when run in a container with a limited
+    # cpu set, which isn't what is being tested here.
+    run_native "$PREFIX/bin/clang" -fopenmp ../hello-omp.c -o hello-omp
+    run_native env KMP_AFFINITY=disabled ./hello-omp
+
+    # Both the OpenMP runtime and the sanitizer runtime that get linked in must
+    # be the ones from the toolchain, not ones from the host - the whole point
+    # of the native target is to not depend on the host's counterparts.
+    case $(uname) in
+    Darwin)
+        libomp_libs=$(otool -L hello-omp)
+        asan_libs=$(otool -L hello-asan)
+        ;;
+    *)
+        libomp_libs=$("$PREFIX/bin/llvm-readelf" --dynamic hello-omp)
+        asan_libs=$("$PREFIX/bin/llvm-readelf" --dynamic hello-asan)
+        ;;
+    esac
+    if ! echo "$libomp_libs" | grep -q libomp; then
+        echo "error: hello-omp isn't linked against the bundled libomp" 1>&2
+        exit 1
+    fi
+    # On ELF the ASan runtime is linked into the executable statically, so
+    # what is checked is that the runtime directory is the one inside the
+    # toolchain, and that no sanitizer runtime of the host gets linked in.
+    if ! "$PREFIX/bin/clang" -print-runtime-dir | grep -q "^$PREFIX/"; then
+        echo "error: the compiler-rt runtime directory isn't in $PREFIX" 1>&2
+        exit 1
+    fi
+    if echo "$asan_libs" | grep -q libasan; then
+        echo "error: hello-asan is linked against the host's libasan" 1>&2
+        exit 1
+    fi
+
+    if [ -d "$PREFIX/include/c++/v1" ]; then
+        # The bundled libc++ must be the C++ library that is used, for headers
+        # as well as for linking; the host's own C++ library must not leak in.
+        # Check the whole include search list: on macOS the SDK has got a
+        # c++/v1 directory of its own, which matches just as well as the
+        # bundled one when only the tail of the path is looked at.
+        cxx_inc=$("$PREFIX/bin/clang++" -E -v ../hello-cpp.cpp -o /dev/null 2>&1 |
+                  sed -n 's/^ \(.*c++\/v1\)$/\1/p')
+        if [ -z "$cxx_inc" ]; then
+            echo "error: no C++ headers are found at all" 1>&2
+            exit 1
+        fi
+        for dir in $cxx_inc; do
+            # Normalize, as clang spells some of the paths with a ".." in them.
+            dir=$(cd "$dir" && pwd) || dir=$dir
+            if [ "$dir" != "$PREFIX/include/c++/v1" ]; then
+                echo "error: the C++ headers in $dir are used along with the bundled libc++" 1>&2
+                exit 1
+            fi
+        done
+        case $(uname) in
+        Darwin)
+            # On macOS the bundled libc++ is linked statically, so it can't be
+            # seen as a library that is linked against; look for its code in
+            # the binary instead, and check that the libc++ of the system isn't
+            # linked in alongside it. otool -l is included for the rpath.
+            libs=$(otool -L hello-cpp; otool -l hello-cpp)
+            if ! "$PREFIX/bin/llvm-nm" --defined-only hello-cpp | grep -q "NSt3__1"; then
+                echo "error: hello-cpp doesn't contain the code of the bundled libc++" 1>&2
+                exit 1
+            fi
+            if otool -L hello-cpp | grep -q libc++; then
+                echo "error: hello-cpp is linked against the libc++ of the system as well" 1>&2
+                exit 1
+            fi
+            ;;
+        *)
+            # Read the dynamic section rather than run ldd, which only handles
+            # the host's own binaries; this may be an aarch64 Linux toolchain
+            # run on, or emulated on, a different machine.
+            libs=$("$PREFIX/bin/llvm-readelf" --dynamic hello-cpp)
+            if ! echo "$libs" | grep -q libc++; then
+                echo "error: hello-cpp isn't linked against libc++" 1>&2
+                exit 1
+            fi
+            ;;
+        esac
+        if ! echo "$libs" | grep -q "$PREFIX/lib"; then
+            echo "error: hello-cpp doesn't look for libraries in $PREFIX/lib" 1>&2
+            exit 1
+        fi
+        if echo "$libs" | grep -q libstdc++; then
+            echo "error: hello-cpp is linked against the host's libstdc++, not the bundled libc++" 1>&2
+            exit 1
+        fi
+        if echo "$libs" | grep -q libgcc; then
+            echo "error: hello-cpp is linked against the host's libgcc, not the bundled compiler-rt" 1>&2
+            exit 1
+        fi
+    else
+        echo "warning: no bundled libc++ in $PREFIX, native C++ uses the host's" 1>&2
+    fi
+
+    cd ../..
+    rm -rf test/native-tests
+    exit 0
+fi
 
 : ${CORES:=$(nproc 2>/dev/null)}
 : ${CORES:=$(sysctl -n hw.ncpu 2>/dev/null)}

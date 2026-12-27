@@ -20,6 +20,7 @@ set -e
 
 unset HOST
 unset HOST_CLANG
+unset NATIVE
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -31,6 +32,12 @@ while [ $# -gt 0 ]; do
     --host=*)
         HOST="${1#*=}"
         ;;
+    --native)
+        NATIVE=1
+        ;;
+    --native-sysroot=*)
+        NATIVE_SYSROOT=${1#*=}
+        ;;
     *)
         PREFIX="$1"
         ;;
@@ -38,11 +45,117 @@ while [ $# -gt 0 ]; do
     shift
 done
 if [ -z "$PREFIX" ]; then
-    echo $0 [--host=triple] [--host-clang[=clang]] dest
+    echo $0 [--host=triple] [--host-clang[=clang]] [--native [--native-sysroot=dir]] dest
     exit 1
 fi
 mkdir -p "$PREFIX"
 PREFIX="$(cd "$PREFIX" && pwd)"
+
+if [ -n "$NATIVE" ]; then
+    # The toolchain itself builds for the host as well, once the runtimes and
+    # the libc++ for the host are installed (build-compiler-rt.sh --native and
+    # build-libcxx.sh --native). Point clang at them in a config file for the
+    # host triple; a config file for a triple is only read when building for
+    # that triple, so the builds for the other targets are left alone.
+    if [ ! -x "$PREFIX/bin/clang" ]; then
+        echo "error: $PREFIX doesn't look like an installed toolchain" 1>&2
+        exit 1
+    fi
+    NATIVE_TRIPLE=$("$PREFIX/bin/clang" -print-target-triple)
+
+    # The libc++ and libunwind are installed in $PREFIX/lib, aside from the
+    # host; use DT_RPATH rather than the DT_RUNPATH default on ELF, so that the
+    # directories are searched for the dependencies of the libraries found
+    # there as well - the bundled libc++ needs the libunwind next to it.
+    case $(uname) in
+    Darwin)
+        NATIVE_RESLIB=darwin
+        # What the loader puts in place of the directory of the toolchain; a
+        # program linked with it finds the libraries next to itself this way,
+        # wherever the toolchain ends up (see wrappers/native-wrapper.sh).
+        NATIVE_ORIGIN=@loader_path
+        NATIVE_DTAGS=
+        # The minimum OS version that the binaries are built for; the SDK's
+        # default is the version of the running system, which makes binaries
+        # that only run there. Use the same version that the bundled libc++
+        # was built for (build-libcxx.sh --native), as the objects of it end
+        # up in the programs, and libc++ requires macOS 11 or newer.
+        : ${MACOS_REDIST_VERSION:=11.0}
+        NATIVE_DEPLOYMENT=-mmacosx-version-min=$MACOS_REDIST_VERSION
+        ;;
+    *)
+        NATIVE_RESLIB=linux
+        NATIVE_ORIGIN='$ORIGIN'
+        NATIVE_DTAGS=-Wl,--disable-new-dtags
+        NATIVE_DEPLOYMENT=
+        ;;
+    esac
+
+    # The flags that don't name a path go in the config file; the paths can't,
+    # as clang reads the paths of a config file as they were when the toolchain
+    # was built, so a toolchain that is moved or unpacked from an archive
+    # elsewhere would look in the directory it was built in. The wrapper
+    # program (wrappers/native-wrapper.sh) names them instead, made relative to
+    # where it runs from.
+    native_cfg() {
+        if [ -n "$NATIVE_DTAGS" ]; then
+            # Use the bundled runtimes, also the low level bits, rather than
+            # the ones belonging to the host's gcc. The unwinder is part of
+            # them too; the sanitizer runtimes do use it, also for plain C.
+            echo "-rtlib=compiler-rt"
+            echo "--unwindlib=libunwind"
+            echo "$NATIVE_DTAGS"
+            # Use the bundled lld, so that neither gcc nor binutils are needed
+            # for building for the host. The name is given without a path,
+            # which is what clang looks up next to itself first.
+            if [ -x "$PREFIX/bin/ld.lld" ]; then
+                echo "--ld-path=ld.lld"
+            fi
+        fi
+        if [ "$NATIVE_RESLIB" != darwin ]; then
+            # On ELF, the bundled libc++ is the one to link against, instead of
+            # the libstdc++ of the host. On macOS -stdlib only selects the
+            # flavour, while the headers come from the SDK, i.e. the headers of
+            # the OS' own libc++; mixing those with the bundled library
+            # produces binaries that break (e.g. with an uncaught
+            # std::length_error), so there the wrapper spells out both.
+            echo "-stdlib=libc++"
+        fi
+        if [ -n "$NATIVE_DEPLOYMENT" ]; then
+            echo "$NATIVE_DEPLOYMENT"
+        fi
+    }
+    native_cfg > "$PREFIX/bin/$NATIVE_TRIPLE-clang.cfg"
+    native_cfg > "$PREFIX/bin/$NATIVE_TRIPLE-clang++.cfg"
+
+    # Install the wrapper as clang, with the names that select the C++ driver
+    # mode and the language standards pointing at it, and keep the driver it
+    # runs under the versioned name that the rest of the toolchain uses.
+    CLANG_MAJOR=$(basename $(echo $PREFIX/lib/clang/* | awk '{print $NF}') | cut -f 1 -d .)
+    # The driver is bin/clang, or a release has bin/clang as a symlink to the
+    # versioned binary in bin/clang-<major>; either way the binary stays under
+    # the versioned name, and what is written below replaces clang itself, so
+    # the symlink has to be removed first (writing through it would put the
+    # wrapper over the binary, which then runs itself).
+    if [ ! -e "$PREFIX/bin/clang-$CLANG_MAJOR" ]; then
+        mv "$PREFIX/bin/clang" "$PREFIX/bin/clang-$CLANG_MAJOR"
+    fi
+    rm -f "$PREFIX/bin/clang"
+    rm -f "$PREFIX/bin/clang++" "$PREFIX/bin/cc" "$PREFIX/bin/c99" "$PREFIX/bin/c11"
+    sed -e "s|^CLANG=.*|CLANG=clang-$CLANG_MAJOR|" \
+        -e "s|^TRIPLE=.*|TRIPLE=$NATIVE_TRIPLE|" \
+        -e "s|^ORIGIN=.*|ORIGIN='$NATIVE_ORIGIN'|" \
+        -e "s|^RESLIB=.*|RESLIB=$NATIVE_RESLIB|" \
+        -e "s|^SYSROOT=.*|SYSROOT=$NATIVE_SYSROOT|" \
+        wrappers/native-wrapper.sh > "$PREFIX/bin/clang"
+    chmod +x "$PREFIX/bin/clang"
+    for name in clang++ cc c99 c11; do
+        ln -sf clang "$PREFIX/bin/$name"
+    done
+
+    echo "Installed the native build config and the wrapper in $PREFIX/bin"
+    exit 0
+fi
 
 : ${ARCHS:=${TOOLCHAIN_ARCHS-i686 x86_64 armv7 aarch64 arm64ec}}
 : ${TARGET_OSES:=${TOOLCHAIN_TARGET_OSES-mingw32 mingw32uwp}}
