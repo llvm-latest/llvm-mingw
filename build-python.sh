@@ -17,7 +17,10 @@
 set -e
 
 : ${LIBFFI_VERSION:=master}
-: ${PYTHON_VERSION:=v3.14.11}
+# The 3.14 branch head after v3.14.11; it contains the OpenSSL 4 support
+# (gh-146207) that the native build needs. Switch back to a release tag once
+# one containing it is out.
+: ${PYTHON_VERSION:=96ff8b1476e768f72f433c60d19541d611f29c71}
 : ${PYTHON_VERSION_MINGW:=fbce73072c3bc1f4a60539b675c9cbed69b0ce40}
 
 unset HOST
@@ -63,16 +66,18 @@ else
     LDFLAGS="$LDFLAGS -Wl,-s -Wl,--gc-sections"
 fi
 
+# Only the revision that gets built is fetched; a full CPython clone is
+# needlessly slow for the CI builds.
 if [ ! -d libffi ]; then
-    git clone https://github.com/libffi/libffi.git
+    git init -q libffi
+    git -C libffi remote add origin https://github.com/libffi/libffi.git
     CHECKOUT_LIBFFI=1
 fi
 
 if [ -n "$SYNC" ] || [ -n "$CHECKOUT_LIBFFI" ]; then
     cd libffi
-    [ -z "$SYNC" ] || git fetch
-    git reset --hard
-    git checkout $LIBFFI_VERSION
+    git fetch --depth 1 -q origin $LIBFFI_VERSION
+    git checkout -f -q FETCH_HEAD
     autoreconf -vfi
     cd ..
 fi
@@ -92,14 +97,15 @@ if [ -z "$HOST" ]; then
     # mingw builds use a separate fork, maintained by msys2
     # which doesn't build on regular Unix
     if [ ! -d cpython-native ]; then
-        git clone https://github.com/python/cpython.git cpython-native
+        git init -q cpython-native
+        git -C cpython-native remote add origin https://github.com/python/cpython.git
         CHECKOUT_PYTHON_NATIVE=1
     fi
 
     if [ -n "$SYNC" ] || [ -n "$CHECKOUT_PYTHON_NATIVE" ]; then
         cd cpython-native
-        [ -z "$SYNC" ] || git fetch
-        git checkout $PYTHON_VERSION
+        git fetch --depth 1 -q origin $PYTHON_VERSION
+        git checkout -f -q FETCH_HEAD
         cd ..
     fi
 
@@ -135,15 +141,15 @@ fi
 
 # Fetching
 if [ ! -d cpython-mingw ]; then
-    git clone https://github.com/msys2-contrib/cpython-mingw.git
+    git init -q cpython-mingw
+    git -C cpython-mingw remote add origin https://github.com/msys2-contrib/cpython-mingw.git
     CHECKOUT_PYTHON=1
 fi
 
 if [ -n "$SYNC" ] || [ -n "$CHECKOUT_PYTHON" ]; then
     cd cpython-mingw
-    [ -z "$SYNC" ] || git fetch
-    git reset --hard
-    git checkout $PYTHON_VERSION_MINGW
+    git fetch --depth 1 -q origin $PYTHON_VERSION_MINGW
+    git checkout -f -q FETCH_HEAD
     autoreconf -vfi
     cd ..
 fi

@@ -78,7 +78,7 @@ sudo apt-fast install -y -o Dpkg::Use-Pty=0 \
     build-essential binutils binutils-dev \
     clang lld llvm gcc g++ make cmake ninja-build \
     python3 python3-pip nasm \
-    autoconf automake autopoint libtool pkg-config \
+    autoconf automake autopoint libtool libltdl-dev pkg-config \
     zip unzip bzip2 xz-utils p7zip-full 7zip \
     zlib1g-dev libzstd-dev \
     gettext less

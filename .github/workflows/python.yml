@@ -1,0 +1,62 @@
+name: Python
+on:
+  push:
+    branches:
+      - '**'
+    paths:
+      - 'build-python.sh'
+      - 'install-dependencies.sh'
+      - '.github/workflows/python.yml'
+  pull_request:
+    paths:
+      - 'build-python.sh'
+      - 'install-dependencies.sh'
+      - '.github/workflows/python.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  DEBIAN_FRONTEND: noninteractive
+
+jobs:
+  # Minimal check of the Python build: the native one is built against the
+  # OpenSSL provided by the distro (OpenSSL 4 on the devel suite), the cross
+  # one follows the pinning of the msys2 cpython-mingw fork.
+  python:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    concurrency:
+      group: python-${{ github.ref }}
+      cancel-in-progress: true
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install Dependencies
+        run: |
+          ./install-dependencies.sh
+          # CPython's configure.ac requires autoconf-archive
+          sudo apt-get install -y -o Dpkg::Use-Pty=0 autoconf-archive
+      - name: Fetch llvm-mingw
+        run: |
+          curl -sSLo llvm-mingw.tar.xz https://github.com/llvm-latest/llvm-mingw/releases/latest/download/llvm-mingw-ucrt-linux-x86_64.tar.xz
+          root=$(tar -tJf llvm-mingw.tar.xz | head -n 1 | cut -d/ -f 1)
+          sudo tar -C /opt -xJf llvm-mingw.tar.xz
+          sudo ln -sfn /opt/$root /opt/llvm-mingw
+      - name: Build native Python
+        run: ./build-python.sh python-native
+      - name: Build cross Python
+        run: |
+          PATH="/opt/llvm-mingw/bin:$PWD/python-native/bin:$PATH" \
+              ./build-python.sh "$PWD"/python --host=x86_64-w64-mingw32
+      - name: Verify
+        run: |
+          set -e
+          python3=./python-native/bin/python3
+          $python3 -c 'import ssl, hashlib, _ssl; print("_ssl:", _ssl.__file__); print("OpenSSL:", ssl.OPENSSL_VERSION)'
+          ldd "$($python3 -c 'import _ssl; print(_ssl.__file__)')" | grep -q 'libssl\.so\.4' \
+              || echo "::warning title=Not OpenSSL 4::The native Python is not linked against libssl.so.4"
+          $python3 -c "import ssl; print('::warning title=Not OpenSSL 4::built against OpenSSL %d' % ssl.OPENSSL_VERSION_INFO[0]) if ssl.OPENSSL_VERSION_INFO[0] < 4 else None"
+          test -f python/bin/python.exe
+          test -d "$(ls -d python/lib/python3.*/ | head -n 1)/lib-dynload"
+          echo "### Python built against $($python3 -c 'import ssl; print(ssl.OPENSSL_VERSION)')" >> $GITHUB_STEP_SUMMARY
