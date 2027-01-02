@@ -180,14 +180,50 @@ if [ -z "$SANITIZERS" ]; then
     done
 fi
 
+MOLD_PE=
+if [ -f "$PREFIX/bin/.mold-info" ]; then
+    . "$PREFIX/bin/.mold-info"
+fi
+
+# The bundled lld, which the fallbacks below name: a Windows package has it as
+# ld.lld.exe, other platforms as ld.lld.
+LLD_BIN=$PREFIX/bin/ld.lld
+[ -x "$LLD_BIN" ] || LLD_BIN=$PREFIX/bin/ld.lld.exe
+
 for arch in $ARCHS; do
     FLAGS=""
+    VERSION_SCRIPT_FLAGS=
     case $arch in
     aarch64)
         FLAGS="$ARM64X_FLAGS"
         ;;
     arm64ec)
         continue
+        ;;
+    esac
+    LLD_FLAGS=
+    case " $MOLD_PE " in
+    *" $arch "*)
+        # -mguard=cf and -marm64x turn into --guard-cf and an arm64xpe link,
+        # neither of which mold implements, so the links of this arch go to
+        # lld, as they do in the other runtimes.
+        if [ -n "$CFGUARD_CFLAGS$FLAGS" ]; then
+            LLD_FLAGS="--ld-path=$LLD_BIN"
+        fi
+        # Version scripts don't apply to PE, and compiler-rt asks for
+        # clang_rt.asan-<arch> when its probe says the linker takes them, a
+        # library that isn't built for Windows; mold is the only PE linker that
+        # passes the probe, and with lld the probe fails anyway.
+        VERSION_SCRIPT_FLAGS="-DCOMPILER_RT_HAS_VERSION_SCRIPT=FALSE"
+        # mold opens a /DEFAULTLIB:foo.lib from an object by that name, while
+        # lld also tries libfoo.a; the Windows wait code asks for
+        # synchronization.lib that way, which mingw-w64 only ships as
+        # libsynchronization.a. The sanitizer runtimes, and what links them,
+        # need the name to exist.
+        libdir="$PREFIX/$arch-w64-mingw32/lib"
+        if [ -f "$libdir/libsynchronization.a" ] && [ ! -e "$libdir/synchronization.lib" ]; then
+            cp "$libdir/libsynchronization.a" "$libdir/synchronization.lib"
+        fi
         ;;
     esac
 
@@ -216,9 +252,10 @@ for arch in $ARCHS; do
         -DCMAKE_FIND_ROOT_PATH_MODE_INCLUDE=ONLY \
         -DCMAKE_FIND_ROOT_PATH_MODE_PACKAGE=ONLY \
         -DSANITIZER_CXX_ABI=libc++ \
-        -DCMAKE_C_FLAGS_INIT="$CFGUARD_CFLAGS $FLAGS" \
-        -DCMAKE_CXX_FLAGS_INIT="$CFGUARD_CFLAGS $FLAGS" \
+        -DCMAKE_C_FLAGS_INIT="$LLD_FLAGS $CFGUARD_CFLAGS $FLAGS" \
+        -DCMAKE_CXX_FLAGS_INIT="$LLD_FLAGS $CFGUARD_CFLAGS $FLAGS" \
         -DCMAKE_ASM_FLAGS_INIT="$FLAGS" \
+        $VERSION_SCRIPT_FLAGS \
         $CMAKEFLAGS \
         $SRC_DIR
     cmake --build . ${CORES:+-j${CORES}}

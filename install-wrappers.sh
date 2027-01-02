@@ -105,13 +105,39 @@ if [ -n "$NATIVE" ]; then
             echo "-rtlib=compiler-rt"
             echo "--unwindlib=libunwind"
             echo "$NATIVE_DTAGS"
-            # Use the bundled lld, so that neither gcc nor binutils are needed
-            # for building for the host. The name is given without a path,
-            # which is what clang looks up next to itself first.
-            if [ -x "$PREFIX/bin/ld.lld" ]; then
-                echo "--ld-path=ld.lld"
-            fi
         fi
+        # Link for the host with the bundled mold, or with the bundled lld
+        # where mold is not installed (the macOS builds of mold are arm64
+        # only), so that neither gcc nor binutils are needed. On Darwin this
+        # replaces the system linker, which was used here before.
+        #
+        # -fuse-ld= is what clang turns into the name of the linker, ld.mold
+        # or, for Mach-O, ld64.mold, and then looks for next to itself before
+        # PATH, so the configuration keeps working when the toolchain is
+        # moved. Mach-O is linked by the Mach-O frontend of mold, ld64.mold;
+        # ld.mold is the ELF and COFF one of the same binary, which cannot
+        # link Mach-O, so it isn't a candidate there.
+        case $NATIVE_RESLIB in
+        darwin)
+            NATIVE_LDS="ld64.mold ld64.lld"
+            ;;
+        *)
+            NATIVE_LDS="ld.mold ld.lld"
+            ;;
+        esac
+        for ld in $NATIVE_LDS; do
+            if [ -x "$PREFIX/bin/$ld" ]; then
+                case $ld in
+                *mold)
+                    echo "-fuse-ld=mold"
+                    ;;
+                *)
+                    echo "-fuse-ld=lld"
+                    ;;
+                esac
+                break
+            fi
+        done
         if [ "$NATIVE_RESLIB" != darwin ]; then
             # On ELF, the bundled libc++ is the one to link against, instead of
             # the libstdc++ of the host. On macOS -stdlib only selects the
@@ -226,10 +252,13 @@ else
     WRAPPER_FLAGS="$WRAPPER_FLAGS -Wl,-s -Wl,--gc-sections"
 fi
 
-# check mold linker on Linux
+# Link the wrappers with mold on Linux, like the rest of the build. They are
+# built with -flto, which the ELF frontend of mold links through the plugin
+# interface; a Windows host and the Windows targets keep their own linker, as
+# the driver allows bitcode only to lld for them.
 if [ "$(uname)" = "Linux" ] && [ -z "$TARGET_WINDOWS" ]; then
-    if command -v mold >/dev/null; then
-        WRAPPER_FLAGS="$WRAPPER_FLAGS -fuse-ld=mold"
+    if [ -x "$PREFIX/bin/ld.mold" ] || command -v ld.mold >/dev/null; then
+        WRAPPER_FLAGS="$WRAPPER_FLAGS -fuse-ld=mold -B$PREFIX/bin"
     fi
 fi
 
@@ -265,6 +294,18 @@ for arch in $ARCHS; do
     # Also accept `--target=$arch-pc-windows-gnu` style arg
     ln -sf $arch-w64-windows-gnu.cfg $PREFIX/bin/$arch-pc-windows-gnu.cfg
 done
+# Use the bundled mold for linking, where build-mold.sh installed it for the
+# architecture; it takes precedence over the -fuse-ld=lld in the common
+# config, and is left out where the release has no GNU style PE frontend.
+./mold-config.sh --archs="$ARCHS" "$PREFIX"
+# The wrappers are built with -flto, and the driver passes bitcode only to a
+# linker it has been told about by -fuse-ld=: --ld-path names the right binary
+# but leaves the bitcode refused, so a Windows host links them with the bundled
+# lld by name. The same holds for the -flto links of the Windows targets, which
+# the wrappers of the toolchain keep on lld.
+if [ -n "$EXEEXT" ] && [ -f "$PREFIX/bin/ld.lld$EXEEXT" ]; then
+    WRAPPER_FLAGS="$WRAPPER_FLAGS -fuse-ld=lld"
+fi
 if [ -n "$HOST" ] && [ -n "$EXEEXT" ]; then
     # TODO: If building natively on msys, pick up the default HOST value from there.
     WRAPPER_FLAGS="$WRAPPER_FLAGS -DDEFAULT_TARGET=\"$HOST\""

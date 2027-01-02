@@ -52,6 +52,18 @@ PREFIX="$(cd "$PREFIX" && pwd)"
 
 export PATH="$PREFIX/bin:$PATH"
 
+# The MinGW architectures that the installed mold links, including the GNU style
+# PE frontend it has for them, as recorded by build-mold.sh.
+MOLD_PE=
+if [ -f "$PREFIX/bin/.mold-info" ]; then
+    . "$PREFIX/bin/.mold-info"
+fi
+
+# The bundled lld, which the fallbacks below name: a Windows package has it as
+# ld.lld.exe, other platforms as ld.lld.
+LLD_BIN=$PREFIX/bin/ld.lld
+[ -x "$LLD_BIN" ] || LLD_BIN=$PREFIX/bin/ld.lld.exe
+
 : ${ARCHS:=${TOOLCHAIN_ARCHS-i686 x86_64 armv7 aarch64 arm64ec}}
 
 if [ -n "$NATIVE" ]; then
@@ -100,6 +112,25 @@ for arch in $ARCHS; do
 
     EXTRA_CFLAGS=""
     EXTRA_LDFLAGS=""
+    arch_cfguard=$CFGUARD_CFLAGS
+    arch_arm64x=$ARM64X_FLAGS
+    arch_ldflags=""
+
+    # -mguard=cf becomes a --guard-cf at link time, and -marm64x an arm64xpe,
+    # neither of which mold implements. Those flags aren't dropped though:
+    # CFG is what the release enables for these runtimes, and the arm64ec
+    # targets link the DLLs through their import libraries, which only carry
+    # the EC entry points in the ARM64X container. The links that need either
+    # option are done by lld instead, all others go to mold.
+    case " $MOLD_PE " in
+    *" $arch "*)
+        if [ -n "$arch_cfguard$arch_arm64x" ]; then
+            echo "Linking the $arch runtimes with lld, mold has no --guard-cf or arm64xpe"
+            arch_ldflags="--ld-path=$LLD_BIN"
+        fi
+        ;;
+    esac
+
     case $arch in
     i686|x86_64)
         # Force using the mingw stdio functions, for correct long double
@@ -107,13 +138,13 @@ for arch in $ARCHS; do
         EXTRA_CFLAGS="-D__USE_MINGW_ANSI_STDIO=1"
         ;;
     aarch64)
-        EXTRA_CFLAGS="$ARM64X_FLAGS"
-        EXTRA_LDFLAGS="$ARM64X_FLAGS"
+        EXTRA_CFLAGS="$arch_arm64x"
         ;;
     arm64ec)
         continue
         ;;
     esac
+    EXTRA_LDFLAGS="$arch_arm64x $arch_ldflags"
 
     cmake \
         ${CMAKE_GENERATOR+-G} "$CMAKE_GENERATOR" \
@@ -145,8 +176,8 @@ for arch in $ARCHS; do
         -DLIBCXXABI_USE_LLVM_UNWINDER=ON \
         -DLIBCXXABI_ENABLE_SHARED=OFF \
         -DLIBCXXABI_LIBDIR_SUFFIX="" \
-        -DCMAKE_C_FLAGS_INIT="$CFGUARD_CFLAGS $EXTRA_CFLAGS" \
-        -DCMAKE_CXX_FLAGS_INIT="$CFGUARD_CFLAGS $EXTRA_CFLAGS" \
+        -DCMAKE_C_FLAGS_INIT="$arch_cfguard $EXTRA_CFLAGS" \
+        -DCMAKE_CXX_FLAGS_INIT="$arch_cfguard $EXTRA_CFLAGS" \
         -DCMAKE_ASM_FLAGS_INIT="$EXTRA_CFLAGS" \
         -DCMAKE_SHARED_LINKER_FLAGS="$EXTRA_LDFLAGS" \
         $CMAKEFLAGS \

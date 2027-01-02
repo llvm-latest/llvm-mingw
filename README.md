@@ -8,6 +8,9 @@ __Add some missing features and several improvements.__
   - Add `libclang` dynamic library
 - Support for building single-architecture macOS binaries
 - Use `mold` linker by default on Linux
+- Ship `mold` inside the toolchain itself (`build-mold.sh`), and default to it
+  for the native target on every platform and for the MinGW targets as soon as
+  the mold release has the GNU style PE frontend
 - Build LLVM gold plugin `LLVMgold.so` for Linux
 - Removed LLVM `NVPTX` target support
 - Windows / macOS: Enabled `zlib-ng` and `zstd` supports for LLVM
@@ -101,7 +104,7 @@ Native (host) target
 --------------------
 
 The same installation can also build for the machine it runs on - Linux or
-macOS - with its own `clang`/`clang++` and its own compiler-rt, lld, libc++
+macOS - with its own `clang`/`clang++` and its own compiler-rt, linker, libc++
 and libomp, so that it can replace the system compiler: put `<prefix>/bin`
 first in `PATH` and build as usual. Of the system, only the C library and, on
 macOS, the SDK are used.
@@ -162,8 +165,10 @@ None of them are added to a compile that names another target, such as
 `clang --target=x86_64-w64-mingw32`: the configuration of that target applies
 then, and the flags of the host one would only get in the way.
 - `-rtlib=compiler-rt` and `--unwindlib=libunwind` in the config file, and
-  `--ld-path=ld.lld` on ELF - by name, which clang resolves next to itself - so
-  that neither the host's gcc nor binutils are needed for linking.
+  `-fuse-ld=mold` for the linker of the toolchain, or `-fuse-ld=lld` where mold
+  is not installed - which clang turns into `ld.mold`, `ld64.mold` on macOS, and
+  looks for next to itself - so that neither the host's gcc nor binutils are
+  needed for linking.
 - On macOS, `-mmacosx-version-min=<MACOS_REDIST_VERSION>` (default 11.0, the
   oldest macOS that libc++ supports); the runtimes for the host are built with
   the same value, so that they don't raise the minimum version of the programs.
@@ -194,9 +199,168 @@ or install the config with the SDK of the Xcode installation to use:
 
     ./install-wrappers.sh --native --native-sysroot=$(xcrun --show-sdk-path) <prefix>
 
-The bundled `ld64.lld` is not used on macOS; the system linker is, together
-with the libraries from the SDK, as that is the platform default.
+On macOS, the bundled `ld64.mold` is used when it is installed, together with
+the libraries from the SDK; without it the sysroot's own linker is.
 
+
+mold linker
+-----------
+
+mold is installed into the toolchain by `build-mold.sh`, from upstream's build
+for the platform the toolchain is for; it is not built here. It picks its
+frontend from the name it is invoked as, and the other names upstream's builds
+carry are for a MSVC style link and for making libraries - `mold-link.exe` and
+`mold-lib.exe`, which a MinGW link never uses - so one mold is installed, under
+one name. The build of `main` also ships a small `ld.mold.exe` that does nothing
+but start `mold-link.exe`; the largest file of the archive is the mold itself,
+and that is the one installed, so the Windows toolchain holds one copy of it
+rather than four:
+
+- Linux: `bin/ld.mold` (ELF), which clang uses with `-fuse-ld=mold`
+- macOS: `bin/ld64.mold` (Mach-O), which the native target links with, plus a
+  `bin/ld.mold` symlink to it for the PE/COFF that the MinGW targets need -
+  the frontend follows the name, and Mach-O is only linked by the Mach-O one
+- Windows: `bin/ld.mold.exe` (PE/COFF, the host and the MinGW targets)
+
+The MinGW targets get `-fuse-ld=mold` in
+`bin/<arch>-w64-windows-gnu.cfg`; the driver passes the whole GNU style link
+line, `-m i386pep` included, and that `-m` selects the PE frontend, so one
+binary serves every architecture it covers.
+
+`-fuse-ld=mold` needs nothing of clang that a `mold` name would: the driver
+takes the value as the name of a linker flavour, prepends `ld.` to it (`ld64.`
+for an Apple target), and looks the result up through `-B`, `COMPILER_PATH`,
+the directory of the compiler and `PATH`, in that order - so the `ld.mold`
+installed next to the compiler is found without a path, and the configuration
+keeps working when the toolchain is moved or unpacked elsewhere. Only when
+nothing of that name and executable turns up does the driver report
+`invalid linker name in argument '-fuse-ld=mold'`, which reads like an
+unsupported linker but is the same "not found" that `--ld-path=` reports.
+
+`-fuse-ld=` is also what the user can override without editing files: a
+`-fuse-ld=lld` given on the command line is read after the configuration and
+wins, while a `--ld-path=` wins over both - which is what the wrappers use for
+the links that mold can't do (see below). `--ld-path=` is used only where a
+specific binary has to be named: the cmake flags of `build-llvm.sh`, where the
+path of the mold that is being installed is known, and those fallbacks.
+
+3.1.0 and older have no such frontend - their Windows support is the MSVC style
+`mold-link.exe` and `mold-lib.exe` - and 3.2.0 carries it for x86_64, i686 and
+aarch64 ([request](https://github.com/rui314/mold/issues/1816),
+[frontend](https://github.com/rui314/mold/pull/1815),
+[aarch64](https://github.com/rui314/mold/pull/1820)). The default source is
+still the artifact of the latest `main` build,
+[read through nightly.link](https://nightly.link/rui314/mold/workflows/build-tarballs/main)
+without a token, as it is newer than any release; `MOLD_MIRROR=https://gh-proxy.com/`
+reads it through that mirror of GitHub where reaching it is slow.
+`MOLD_SOURCE=release` installs the `MOLD_VERSION` (3.2.0) release instead,
+which links ELF, Mach-O and, since 3.2.0, the MinGW targets as well; a release
+older than that installs with no PE frontend recorded in `bin/.mold-info`.
+
+What mold covers, of what llvm-mingw needs:
+
+| Target | mold |
+| --- | --- |
+| Linux x86_64, aarch64, arm, riscv64, s390x, loongarch64, ppc64le host (ELF) | yes |
+| macOS arm64 host (Mach-O, beta) | yes |
+| macOS x86_64 host | no build upstream |
+| Windows x86_64 host (PE/COFF) | yes, `ld.mold.exe` |
+| Windows arm64 host (PE/COFF) | yes, `arm64-windows` asset, since 3.2.0 also in a release |
+| MinGW i686 | `i386pe`, GNU style frontend |
+| MinGW x86_64 | `i386pep`, as above |
+| MinGW aarch64 | `arm64pe`, as above |
+| MinGW armv7 | no frontend upstream, keeps `lld` |
+| MinGW arm64ec | no frontend upstream, keeps `lld` |
+
+Which architectures the installed mold covers is what `build-mold.sh` records in
+`bin/.mold-info`, which `mold-config.sh`, `build-llvm.sh` and the tests read;
+nothing is looked for in the binary, and a release that does carry the frontend
+only needs that table updated. Where there is no build of mold for the platform
+the toolchain runs on, or no frontend for an architecture, nothing is installed
+for it and those targets keep `lld`.
+
+Building the toolchain links with mold too: `build-all.sh` installs it into
+the prefix, and every place that uses it names the binary itself - LLVM through
+`-DCMAKE_*_LINKER_FLAGS=--ld-path=...`, the MinGW targets of a cross build
+through the `-fuse-ld=mold` of their configuration where the recorded frontend
+covers their architecture, the `<arch>-w64-mingw32-ld` wrappers (which keep
+`lld` for the machines with no frontend), and make, busybox, the wrapper
+programs and the native Python through `-fuse-ld=mold -B<prefix>/bin`.
+mold is deliberately not put on the `PATH`: the toolchain in the prefix is
+still incomplete while it is being built, and `bin/gcc` (a wrapper around the
+clang being built) would otherwise be picked up by the `configure` scripts of
+the mingw-w64 tools, which run before the libraries it needs exist. No mold
+package of the host is needed. `--no-mold` leaves mold out altogether.
+
+What the frontend doesn't implement yet, and what is done about it. Each of
+these falls back to `lld` for the links that need the missing piece, rather
+than dropping the feature from the toolchain; every other link keeps using
+mold. Upstream merged the MinGW frontend itself in
+[#1815](https://github.com/rui314/mold/pull/1815) (aarch64:
+[#1820](https://github.com/rui314/mold/pull/1820), `--exclude-symbols`:
+[#1819](https://github.com/rui314/mold/pull/1819)), and closed the umbrella
+issue [#1816](https://github.com/rui314/mold/issues/1816); none of the gaps
+below has an issue of its own, so the table names the file to look at and the
+search to run instead:
+
+| Gap | What asks for it | What is done here | Upstream status (checked 2027-01-02) |
+| --- | --- | --- | --- |
+| `--guard-cf` | `-mguard=cf`, on by default for the release DLLs | wrappers send `-mguard=cf` links to `lld`; the three runtime scripts link those DLLs with `lld` (`--disable-cfguard` reverts them to mold) | not in the MinGW frontend; `coff/cmdline.rs` has it for MSVC only ([`coff/mingw.rs`](https://github.com/rui314/mold/blob/main/coff/mingw.rs), [search](https://github.com/rui314/mold/issues?q=is%3Aissue+guard-cf)) |
+| `arm64xpe` | `-marm64x`, the aarch64 DLLs stay ARM64X | same three scripts link them with `--ld-path=<prefix>/bin/ld.lld` | `-m` takes `i386pe`, `i386pep`, `arm64pe`/`aarch64pe` only ([search](https://github.com/rui314/mold/issues?q=is%3Aissue+arm64x)) |
+| `--require-defined` | `-fsanitize=address`, requires `___asan_seh_interceptor` | wrappers keep asan links on `lld` | ELF frontend only ([search](https://github.com/rui314/mold/issues?q=is%3Aissue+require-defined)) |
+| armv7, arm64ec targets | `-mthumb2pe`, `arm64ecpe` | those targets keep `lld` for every link | no PE frontend for either machine ([search](https://github.com/rui314/mold/issues?q=is%3Aissue+thumb2pe)) |
+| LTO on PE | `-flto` for a Windows target | those links keep `ld.lld`: the driver hands bitcode only to a linker it knows to take it, which for a MinGW target is `-fuse-ld=lld` alone, and answers every other linker with `unable to pass LLVM bit-code files to linker` ([mstorsjo/llvm-mingw#379](https://github.com/mstorsjo/llvm-mingw/issues/379), [llvm/llvm-project#161040](https://github.com/llvm/llvm-project/issues/161040)) | the PE frontend does have LTO of its own ([`coff/llvm_lto.rs`](https://github.com/rui314/mold/blob/main/coff/llvm_lto.rs)), but nothing reaches it through the driver |
+| LTO on Mach-O | `-flto` for an Apple target | `ld64.mold` compiles the bitcode with the `libLTO.dylib` of the toolchain, which it finds in `lib` beside its `bin` (or `-lto_library`, `MOLD_LTO_LIBRARY`); only a toolchain without that library keeps those links on `ld64.lld` | the Mach-O frontend has LTO, through the LLVM C API ([`macho/lto.rs`](https://github.com/rui314/mold/blob/main/macho/lto.rs)) |
+
+To see whether a gap is gone: rebuild mold from `main` (`build-mold.sh`, the CI
+tarball) and either run `bin/ld.mold --help` for the option, or link something
+that needs it.
+
+When a gap starts working, remove its row from the table above and the matching
+fallback; the architectures that mold covers are listed in `bin/.mold-info`,
+written by `build-mold.sh`, and are what the scripts decide on.
+- LTO. The ELF frontend links bitcode through the linker plugin interface,
+  which is what the driver passes (`-plugin .../lib/LLVMgold.so`), so `-flto`
+  works for the host once that plugin is part of the build. The PE and Mach-O
+  frontends instead read the bitcode themselves and compile it with LLVM's LTO
+  C API, which they load at run time. The driver only hands bitcode to a linker
+  it knows to take it, though, and for a MinGW target that set is
+  `-fuse-ld=lld` alone: every other linker is answered with `unable to pass
+  LLVM bit-code files to linker` ([mstorsjo/llvm-mingw#379](https://github.com/mstorsjo/llvm-mingw/issues/379),
+  [llvm/llvm-project#161040](https://github.com/llvm/llvm-project/issues/161040)).
+  A `-flto` link for a Windows target therefore goes to `ld.lld` whatever is
+  installed, which is why the wrappers keep it there for every architecture
+  rather than only the ones that mold has no frontend for; the LTO of the PE
+  frontend stays out of reach of the driver for now. An Apple target is not
+  gated that way: `ld64.mold` compiles the bitcode with the `libLTO.dylib` it
+  finds in `lib` next to its `bin` (or the one `-lto_library` or
+  `MOLD_LTO_LIBRARY` names), so its `-flto` links stay mold, and only a
+  toolchain without that library falls back to `ld64.lld`. A link for the host
+  is the plugin case, and `wrappers/native-wrapper.sh` names
+  `<prefix>/lib/libLTO.so` (or `.dylib`) in `MOLD_LTO_LIBRARY` for it, as mold
+  does not search `lib` for the library. A build of this tree has both: `lto`
+  is one of the `LLVM_TOOLCHAIN_TOOLS` that `build-llvm.sh` builds and installs,
+  as `libLTO.so`, `libLTO.dylib` or `LTO.dll`, and `LLVMgold.so` is part of the
+  same build on Unix. Both are kept by `strip-llvm.sh`, which keeps the tools
+  that a link needs as well - `llvm-ar` and the librarian, `llvm-objcopy`,
+  `llvm-dlltool`, and `llvm-config` to build against the LLVM the toolchain
+  carries. A native toolchain also keeps `ld64.lld` and `dsymutil`, which a
+  macOS build of the host programs needs. The test suite checks both cases: that
+  a `-flto` link for a target reaches `ld.lld`, and that a host one reaches the
+  mold of the toolchain when the toolchain carries the library.
+The wrappers add `--ld-path=<prefix>/bin/ld.lld` (or `ld64.lld` for an Apple
+target) before the user's own options, so an explicitly given `--ld-path` still
+wins. Each of these fallbacks is one `case` in `wrappers/clang-target-wrapper.sh`
+and `.c`, plus the `arch_ldflags` that the three runtime scripts add; drop them
+as upstream implements the option, and mold links those cases as well.
+
+Two behaviours that compiler-rt has to be told about: mold takes
+`--version-script` where `lld` does not, which makes it ask for a library it
+only builds outside Windows - the compiler-rt build tells it that version
+scripts aren't available. And it opens a `/DEFAULTLIB:foo.lib` from an object
+by that exact name, where `lld` tries `libfoo.a` as well, so that build adds
+the `synchronization.lib` the Windows wait code asks for next to the
+`libsynchronization.a` that mingw-w64 ships.
 
 Building in MSYS2
 -----------------

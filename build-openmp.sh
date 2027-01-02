@@ -47,6 +47,18 @@ PREFIX="$(cd "$PREFIX" && pwd)"
 
 export PATH="$PREFIX/bin:$PATH"
 
+# The MinGW architectures that the installed mold links, including the GNU style
+# PE frontend it has for them, as recorded by build-mold.sh.
+MOLD_PE=
+if [ -f "$PREFIX/bin/.mold-info" ]; then
+    . "$PREFIX/bin/.mold-info"
+fi
+
+# The bundled lld, which the fallbacks below name: a Windows package has it as
+# ld.lld.exe, other platforms as ld.lld.
+LLD_BIN=$PREFIX/bin/ld.lld
+[ -x "$LLD_BIN" ] || LLD_BIN=$PREFIX/bin/ld.lld.exe
+
 : ${ARCHS:=${TOOLCHAIN_ARCHS-i686 x86_64 armv7 aarch64 arm64ec}}
 
 if [ -n "$NATIVE" ]; then
@@ -88,12 +100,31 @@ for arch in $ARCHS; do
         CMAKEFLAGS="$CMAKEFLAGS -DCMAKE_CXX_COMPILER_LAUNCHER=$COMPILER_LAUNCHER"
     fi
 
+    arch_cfguard=$CFGUARD_CFLAGS
+    arch_arm64x=$ARM64X_FLAGS
+    arch_ldflags=""
+
+    # -mguard=cf becomes a --guard-cf at link time, and -marm64x an arm64xpe,
+    # neither of which mold implements. Those flags aren't dropped though:
+    # CFG is what the release enables for this runtime, and the arm64ec
+    # targets link the DLL through its import library, which only carries the
+    # EC entry points in the ARM64X container. The links that need either
+    # option are done by lld instead, all others go to mold.
+    case " $MOLD_PE " in
+    *" $arch "*)
+        if [ -n "$arch_cfguard$arch_arm64x" ]; then
+            echo "Linking the $arch OpenMP runtime with lld, mold has no --guard-cf or arm64xpe"
+            arch_ldflags="--ld-path=$LLD_BIN"
+        fi
+        ;;
+    esac
+
     case $arch in
     x86_64)
         CMAKEFLAGS="$CMAKEFLAGS -DLIBOMP_ASMFLAGS=-m64"
         ;;
     aarch64)
-        FLAGS="$ARM64X_FLAGS"
+        FLAGS="$arch_arm64x"
         ;;
     arm64ec)
         continue
@@ -118,9 +149,9 @@ for arch in $ARCHS; do
         -DCMAKE_RANLIB="$PREFIX/bin/llvm-ranlib" \
         -DLLVM_ENABLE_RUNTIMES="openmp" \
         -DLIBOMP_ENABLE_SHARED=TRUE \
-        -DCMAKE_C_FLAGS_INIT="$CFGUARD_CFLAGS $FLAGS" \
-        -DCMAKE_CXX_FLAGS_INIT="$CFGUARD_CFLAGS $FLAGS" \
-        -DCMAKE_SHARED_LINKER_FLAGS="$FLAGS" \
+        -DCMAKE_C_FLAGS_INIT="$arch_cfguard $FLAGS" \
+        -DCMAKE_CXX_FLAGS_INIT="$arch_cfguard $FLAGS" \
+        -DCMAKE_SHARED_LINKER_FLAGS="$FLAGS $arch_ldflags" \
         $CMAKEFLAGS \
         ..
     cmake --build . ${CORES:+-j${CORES}}

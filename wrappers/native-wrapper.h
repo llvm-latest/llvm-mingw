@@ -42,8 +42,11 @@ typedef char TCHAR;
 #define _tcslen strlen
 #define _tcscmp strcmp
 #define _tcsncmp strncmp
+#define _tcsstr strstr
 #define _tperror perror
 #define _texecvp execvp
+#define _tfopen fopen
+#define _tgetenv getenv
 #define _tmain main
 #define _ftprintf fprintf
 #define _vftprintf vfprintf

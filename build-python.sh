@@ -90,6 +90,11 @@ if [ -z "$HOST" ]; then
         export CC="$COMPILER_LAUNCHER gcc"
         export CXX="$COMPILER_LAUNCHER g++"
     fi
+    # This builds for the host, so link it with mold where it is there.
+    if [ -x "$PREFIX/bin/ld.mold" ] || [ -x "$PREFIX/bin/ld64.mold" ] ||
+        command -v ld.mold >/dev/null || command -v ld64.mold >/dev/null; then
+        LDFLAGS="$LDFLAGS -fuse-ld=mold -B$PREFIX/bin"
+    fi
     # With native GCC (`--with-lto` will add the following flags)
     # LDFLAGS="$LDFLAGS -flto -ffat-lto-objects -flto-partition=none"
 

@@ -78,6 +78,9 @@ while [ $# -gt 0 ]; do
     --no-tools)
         NO_TOOLS=1
         ;;
+    --no-mold)
+        NO_MOLD=1
+        ;;
     --wipe-runtimes)
         WIPE_RUNTIMES=1
         ;;
@@ -221,6 +224,20 @@ if [ "$(uname)" = "Darwin" ]; then
         # the stage1 llvm-mingw toolchain and use the system compiler anyway.)
         export SDKROOT=$(xcrun --show-sdk-path)
     fi
+fi
+
+if [ -z "$NO_MOLD" ]; then
+    # Install mold into the toolchain before anything gets built, so that the
+    # host tools that are built below link with it, rather than with whatever
+    # linker the host happens to have. build-llvm.sh picks it up from the
+    # PATH, and install-wrappers.sh points the toolchain at it afterwards.
+    ./build-mold.sh $PREFIX $HOST_ARGS
+    # mold must not be put on the PATH here: the toolchain in $PREFIX is still
+    # incomplete at this point (bin/gcc and bin/cc exist once install-wrappers.sh
+    # has run, but the libraries it links against are built later), and the
+    # helpers that are built below must not pick it up. The scripts that link
+    # programs name the binary explicitly instead (-fuse-ld=mold with
+    # -B$PREFIX/bin, --ld-path in build-llvm.sh).
 fi
 
 if [ -z "$NO_TOOLS" ]; then

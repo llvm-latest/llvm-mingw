@@ -102,6 +102,13 @@ ifneq ($(HAVE_CFGUARD),)
     TESTS_ASAN_CFGUARD = $(TESTS_ASAN)
 endif
 TESTS_ATOMIC = atomic-helpers atomic-load-store
+# -flto is tested with the linker the configuration names (mold) as well as
+# with lld explicitly, when the toolchain has an lld to point at: the two
+# compile the bitcode in different ways - mold loads the LTO library itself,
+# lld has it built in - and a toolchain that carries no such library has mold
+# fall back to lld, which these links then cover as well.
+TESTS_LTO_C = hello
+TESTS_LTO_CPP = hello-cpp
 
 TARGETS_C = $(addsuffix $(EXEEXT), $(TESTS_C))
 TARGETS_C_DLL = $(addsuffix $(DLLEXT), $(TESTS_C_DLL))
@@ -135,6 +142,12 @@ TARGETS_UBSAN = $(addsuffix $(EXEEXT), $(TESTS_UBSAN))
 TARGETS_ASAN_CFGUARD = $(addsuffix -asan-cfguard$(EXEEXT), $(TESTS_ASAN_CFGUARD))
 TARGETS_OMP = $(addsuffix $(EXEEXT), $(TESTS_OMP))
 TARGETS_ATOMIC = $(addsuffix $(EXEEXT), $(TESTS_ATOMIC))
+TARGETS_LTO_C = $(addsuffix -lto$(EXEEXT), $(TESTS_LTO_C))
+TARGETS_LTO_CPP = $(addsuffix -lto$(EXEEXT), $(TESTS_LTO_CPP))
+ifneq ($(LLD_PATH),)
+    TARGETS_LTO_C_LLD = $(addsuffix -lto-lld$(EXEEXT), $(TESTS_LTO_C))
+    TARGETS_LTO_CPP_LLD = $(addsuffix -lto-lld$(EXEEXT), $(TESTS_LTO_CPP))
+endif
 
 TARGETS = \
     $(TARGETS_C) $(TARGETS_C_DLL) $(TARGETS_C_LINK_DLL) $(TARGETS_C_NO_BUILTIN) $(TARGETS_C_ANSI_STDIO) $(TARGETS_C_NOANSI_STDIO) $(TARGETS_C_AS_CPP) \
@@ -144,7 +157,8 @@ TARGETS = \
     $(TARGETS_IDL) $(TARGETS_RES) \
     $(TARGETS_OTHER_TARGETS) $(TARGETS_UWP) $(TARGETS_UWP_FAIL) \
     $(TARGETS_ASAN) $(TARGETS_UBSAN) $(TARGETS_ASAN_CFGUARD) \
-    $(TARGETS_OMP) $(TARGETS_ATOMIC)
+    $(TARGETS_OMP) $(TARGETS_ATOMIC) \
+    $(TARGETS_LTO_C) $(TARGETS_LTO_CPP) $(TARGETS_LTO_C_LLD) $(TARGETS_LTO_CPP_LLD)
 
 # crt-test-fortify doesn't trigger failures
 FAILURE_TESTS = \
@@ -224,6 +238,21 @@ $(TARGETS_ASAN_CFGUARD): %-asan-cfguard$(EXEEXT): %.c
 
 $(TARGETS_OMP): %$(EXEEXT): %.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) $< -o $@ -fopenmp=libomp
+
+# Without --ld-path, the linker that the configuration names is used (mold,
+# where the toolchain has it for this machine); with it, the lld of the
+# toolchain, which links the bitcode itself.
+$(TARGETS_LTO_C): %-lto$(EXEEXT): %.c
+	$(CC) $(CPPFLAGS) $(CFLAGS) $< -o $@ -flto
+
+$(TARGETS_LTO_CPP): %-lto$(EXEEXT): %.cpp
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< -o $@ -flto
+
+$(TARGETS_LTO_C_LLD): %-lto-lld$(EXEEXT): %.c
+	$(CC) $(CPPFLAGS) $(CFLAGS) $< -o $@ -flto --ld-path=$(LLD_PATH)
+
+$(TARGETS_LTO_CPP_LLD): %-lto-lld$(EXEEXT): %.cpp
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< -o $@ -flto --ld-path=$(LLD_PATH)
 
 $(TARGETS_ATOMIC): %$(EXEEXT): %.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) $< -o $@ -Wno-atomic-alignment

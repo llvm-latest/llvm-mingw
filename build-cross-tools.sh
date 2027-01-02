@@ -125,6 +125,9 @@ fi
 if [ -z "$NO_MINGW_W64_TOOLS" ]; then
     ./build-mingw-w64-tools.sh $PREFIX --skip-include-triplet-prefix --host=$HOST
 fi
+if [ -z "$NO_MOLD" ]; then
+    ./build-mold.sh $PREFIX --host=$HOST
+fi
 ./install-wrappers.sh $PREFIX --host=$HOST
 ./prepare-cross-toolchain.sh $NATIVE $PREFIX $CROSS_ARCH
 if [ -z "$NO_MAKE" ]; then

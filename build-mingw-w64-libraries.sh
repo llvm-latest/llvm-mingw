@@ -18,15 +18,16 @@ set -e
 
 . ./logging.sh
 
-USE_CFLAGS="-g -O2 -mguard=cf"
+USE_CFLAGS="-g -O2"
+CFGUARD_CFLAGS="-mguard=cf"
 
 while [ $# -gt 0 ]; do
     case "$1" in
     --enable-cfguard)
-        USE_CFLAGS="-g -O2 -mguard=cf"
+        CFGUARD_CFLAGS="-mguard=cf"
         ;;
     --disable-cfguard)
-        USE_CFLAGS="-g -O2"
+        CFGUARD_CFLAGS=
         ;;
     *)
         PREFIX="$1"
@@ -42,6 +43,18 @@ mkdir -p "$PREFIX"
 PREFIX="$(cd "$PREFIX" && pwd)"
 export PATH="$PREFIX/bin:$PATH"
 unset CC
+
+# The MinGW architectures that the installed mold links, including the GNU style
+# PE frontend it has for them, as recorded by build-mold.sh.
+MOLD_PE=
+if [ -f "$PREFIX/bin/.mold-info" ]; then
+    . "$PREFIX/bin/.mold-info"
+fi
+
+# The bundled lld, which the fallbacks below name: a Windows package has it as
+# ld.lld.exe, other platforms as ld.lld.
+LLD_BIN=$PREFIX/bin/ld.lld
+[ -x "$LLD_BIN" ] || LLD_BIN=$PREFIX/bin/ld.lld.exe
 
 : ${CORES:=$(nproc 2>/dev/null)}
 : ${CORES:=$(sysctl -n hw.ncpu 2>/dev/null)}
@@ -69,9 +82,29 @@ for lib in winpthreads winstorecompat; do
     cd $lib
     FLAGS=""
     for arch in $ARCHS; do
+        arch_cfguard=$CFGUARD_CFLAGS
+        arch_arm64x=$ARM64X_FLAGS
+        arch_ldflags=""
+
+        # -mguard=cf becomes a --guard-cf at link time, and -marm64x an
+        # arm64xpe, neither of which mold implements. Those flags aren't
+        # dropped though: CFG is what the release enables for this library,
+        # and the arm64ec targets link the DLL through its import library,
+        # which only carries the EC entry points in the ARM64X container. The
+        # links that need either option are done by lld instead, all others go
+        # to mold.
+        case " $MOLD_PE " in
+        *" $arch "*)
+            if [ -n "$arch_cfguard$arch_arm64x" ]; then
+                echo "Linking $lib for $arch with lld, mold has no --guard-cf or arm64xpe"
+                arch_ldflags="--ld-path=$LLD_BIN"
+            fi
+            ;;
+        esac
+
         case $arch in
         aarch64)
-            FLAGS="$ARM64X_FLAGS"
+            FLAGS="$arch_arm64x"
             ;;
         arm64ec)
             continue
@@ -92,9 +125,9 @@ for lib in winpthreads winstorecompat; do
         arch_prefix="$PREFIX/$arch-w64-mingw32"
         ../configure --host=$arch-w64-mingw32 --prefix="$arch_prefix" --libdir="$arch_prefix/lib" \
             --enable-silent-rules \
-            CFLAGS="$USE_CFLAGS $FLAGS" \
-            CXXFLAGS="$USE_CFLAGS $FLAGS" \
-            LDFLAGS="$FLAGS"
+            CFLAGS="$USE_CFLAGS $arch_cfguard $FLAGS" \
+            CXXFLAGS="$USE_CFLAGS $arch_cfguard $FLAGS" \
+            LDFLAGS="$FLAGS $arch_ldflags"
         $MAKE -j$CORES
         $MAKE install
         cd ..

@@ -93,6 +93,78 @@ mingw32uwp)
 esac
 
 FLAGS="$FLAGS -target $TARGET"
+
+# The Mach-O frontend of mold compiles the bitcode of a -flto link itself, with
+# the libLTO.dylib that it looks for in the lib directory next to its bin, so an
+# Apple target needs nothing named here. The PE frontend can do the same, but
+# the driver never hands it bitcode: it passes bitcode only to a linker it knows
+# to take it, which for a MinGW target is -fuse-ld=lld and nothing else, and
+# answers every other linker with "unable to pass LLVM bit-code files to
+# linker". Those links therefore keep lld, whatever mold is installed.
+LTO_LIBRARY=
+case $TARGET in
+*apple*|*darwin*)
+    if [ -f "$DIR/../lib/libLTO.dylib" ]; then
+        LTO_LIBRARY=1
+    fi
+    ;;
+esac
+
+# Keep the links that the installed mold can't do on this target on lld
+# instead; every other link goes to the configured default, mold.
+# This is put before the user's own options, so that a user supplied --ld-path
+# still takes precedence.
+#
+# - AddressSanitizer: the driver passes --require-defined, which the MinGW
+#   frontend of mold doesn't implement (it needs the linker to require
+#   ___asan_seh_interceptor from the dynamic runtime thunk).
+# - Control Flow Guard: -mguard=cf becomes --guard-cf, which mold only takes
+#   in its MSVC frontend (/guard:cf), not in the MinGW one.
+# - -flto: the driver refuses to pass bitcode to anything but lld on a MinGW
+#   target, so those links are lld's; on an Apple target the Mach-O frontend of
+#   mold compiles the bitcode with libLTO.dylib, unless the toolchain has none.
+LD_FALLBACK=""
+LD_FALLBACK_BITCODE=""
+case $TARGET in
+*apple*|*darwin*)
+    if [ -z "$LTO_LIBRARY" ]; then
+        case " $* " in
+        *-flto*)
+            LD_FALLBACK=1
+            ;;
+        esac
+    fi
+    ;;
+*mingw*|*windows*)
+    case " $* " in
+    *-fsanitize=*address*|*-mguard=cf*)
+        LD_FALLBACK=1
+        ;;
+    esac
+    # Bitcode is only passed on when the driver has been told lld by -fuse-ld=,
+    # which is what MinGW::NativeLLVMSupport reads; --ld-path alone names the
+    # right linker but leaves the bitcode refused.
+    case " $* " in
+    *-flto*)
+        LD_FALLBACK=1
+        LD_FALLBACK_BITCODE=1
+        ;;
+    esac
+    ;;
+esac
+if [ -n "$LD_FALLBACK" ]; then
+    LDFALLBACK_BIN=ld.lld
+    case $TARGET in
+    *apple*|*darwin*)
+        LDFALLBACK_BIN=ld64.lld
+        ;;
+    esac
+    FLAGS="$FLAGS --ld-path=$DIR/$LDFALLBACK_BIN"
+    if [ -n "$LD_FALLBACK_BITCODE" ]; then
+        FLAGS="$FLAGS -fuse-ld=lld"
+    fi
+fi
+
 FLAGS="$FLAGS --end-no-unused-arguments"
 
 $CCACHE "$CLANG" $FLAGS "$@" $LINKER_FLAGS

@@ -25,6 +25,12 @@
 #define DEFAULT_TARGET "x86_64-w64-mingw32"
 #endif
 
+#ifdef _WIN32
+#define EXE_SUFFIX ".exe"
+#else
+#define EXE_SUFFIX ""
+#endif
+
 int _tmain(int argc, TCHAR* argv[]) {
     const TCHAR *dir;
     const TCHAR *target;
@@ -80,6 +86,73 @@ int _tmain(int argc, TCHAR* argv[]) {
 
     exec_argv[arg++] = _T("-target");
     exec_argv[arg++] = target;
+
+    int windows_target = _tcsstr(target, _T("mingw")) ||
+                         _tcsstr(target, _T("windows")) ||
+                         _tcsstr(target, _T("cygwin"));
+    int macho_target = _tcsstr(target, _T("apple")) ||
+                       _tcsstr(target, _T("darwin"));
+
+    // The Mach-O frontend of mold compiles the bitcode of a -flto link itself,
+    // with the libLTO.dylib that it looks for in the lib directory next to its
+    // bin, so an Apple target needs nothing named here. The PE frontend can do
+    // the same, but the driver never hands it bitcode: it passes bitcode only
+    // to a linker it knows to take it, which for a MinGW target is -fuse-ld=lld
+    // and nothing else. Those links therefore keep lld, whatever mold is there.
+    int have_lto_library = 0;
+    if (macho_target) {
+        FILE *f = _tfopen(concat(dir, _T("../lib/libLTO.dylib")), _T("rb"));
+        if (f) {
+            fclose(f);
+            have_lto_library = 1;
+        }
+    }
+
+    // Keep the links that the installed mold can't do on this target on lld
+    // instead; every other link goes to the configured default, mold. This is
+    // put here, before the user's own options, so that a user supplied
+    // --ld-path still takes precedence.
+    //
+    // - AddressSanitizer: the driver passes --require-defined, which the MinGW
+    //   frontend of mold doesn't implement (it needs the linker to require
+    //   ___asan_seh_interceptor from the dynamic runtime thunk).
+    // - Control Flow Guard: -mguard=cf becomes --guard-cf, which mold only
+    //   takes in its MSVC frontend (/guard:cf), not in the MinGW one.
+    // - -flto: the driver refuses to pass bitcode to anything but lld on a
+    //   MinGW target, so those links are lld's; on an Apple target the Mach-O
+    //   frontend of mold compiles the bitcode with libLTO.dylib, unless the
+    //   toolchain has none.
+    int ld_fallback = 0;
+    int ld_fallback_bitcode = 0;
+    for (int i = 1; i < argc; i++) {
+        if (macho_target && !have_lto_library &&
+            !_tcsncmp(argv[i], _T("-flto"), 5))
+            ld_fallback = 1;
+        if (windows_target && !_tcsncmp(argv[i], _T("-flto"), 5)) {
+            // Bitcode is only passed on when the driver has been told lld by
+            // -fuse-ld=, which is what MinGW::NativeLLVMSupport reads;
+            // --ld-path alone names the right linker but leaves bitcode
+            // refused.
+            ld_fallback = 1;
+            ld_fallback_bitcode = 1;
+        }
+        if (windows_target && !_tcsncmp(argv[i], _T("-fsanitize="), 11) &&
+            _tcsstr(argv[i], _T("address")))
+            ld_fallback = 1;
+        if (windows_target &&
+            !_tcsncmp(argv[i], _T("-mguard="), 8) &&
+            _tcsstr(argv[i], _T("cf")))
+            ld_fallback = 1;
+    }
+    if (ld_fallback) {
+        const TCHAR *ld = macho_target ? _T("ld64.lld") : _T("ld.lld");
+        exec_argv[arg++] =
+            concat(_T("--ld-path="),
+                   concat(concat(dir, ld), _T(EXE_SUFFIX)));
+        if (ld_fallback_bitcode)
+            exec_argv[arg++] = _T("-fuse-ld=lld");
+    }
+
     exec_argv[arg++] = _T("--end-no-unused-arguments");
 
     for (int i = 1; i < argc; i++)

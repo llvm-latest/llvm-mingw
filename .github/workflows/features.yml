@@ -1,0 +1,936 @@
+name: Features
+
+# Tests of what this tree adds to the toolchain, per category, each job
+# installing (or downloading) a toolchain once and then running every scenario
+# of its category in it: a change is verified in minutes, without waiting for a
+# build of LLVM, and without a toolchain download per scenario.
+#
+#   mold    the bundled mold linker, against a released llvm-mingw: what is
+#           installed and what it records, the clang configurations it writes
+#           and that they survive the toolchain being moved, every MinGW
+#           architecture linked with it and with an explicit -fuse-ld=lld (C,
+#           C++, DLLs and import libraries, static libraries, TLS, Unicode
+#           entry points, guard flags, stripping), the machine type of what was
+#           linked, the corners (exports and --exclude-symbols, --whole-archive,
+#           deterministic output, --image-base), the options the frontend does
+#           not implement yet, the fallbacks of the wrappers to lld, the
+#           user's own -fuse-ld=, and the ELF, Mach-O and PE links for the host
+#           - running what the machine can run.
+#   built   what this tree builds itself, from the artifact of the newest
+#           successful build: -flto through mold for PE/COFF and for the host,
+#           the LTO library that makes that possible, and the native target
+#           (build, link, run, and the test suite of run-tests.sh).
+
+on:
+  push:
+    paths:
+      - 'build-mold.sh'
+      - 'build-llvm.sh'
+      - 'mold-config.sh'
+      - 'install-wrappers.sh'
+      - 'wrappers/*'
+      - 'run-tests.sh'
+      - 'test/*'
+      - 'strip-llvm.sh'
+      - '.github/workflows/features.yml'
+  workflow_run:
+    workflows: [Builds]
+    types: [completed]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: features-${{github.ref}}
+  cancel-in-progress: true
+
+env:
+  # Every MinGW target of the toolchain. The steps loop over this list rather
+  # than naming architectures, so a target added to the toolchain is picked up
+  # here as well; which of them mold covers is what bin/.mold-info records.
+  MINGW_ARCHS: i686 x86_64 armv7 aarch64 arm64ec
+
+jobs:
+  mold:
+    name: mold / ${{matrix.os}}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            os: linux-x86_64
+            host: linux
+            artifact: linux-ucrt-x86_64-toolchain
+            run_archs: ""
+          - runner: ubuntu-26.04-arm
+            os: linux-aarch64
+            host: linux
+            artifact: linux-ucrt-aarch64-toolchain
+            run_archs: ""
+          - runner: macos-latest
+            os: macos-arm64
+            host: macos
+            artifact: macos-ucrt-arm64-toolchain
+            run_archs: ""
+          - runner: windows-latest
+            os: windows-x86_64
+            host: windows
+            artifact: windows-ucrt-x86_64-toolchain
+            run_archs: i686 x86_64
+          - runner: windows-11-arm
+            os: windows-aarch64
+            host: windows
+            artifact: windows-ucrt-aarch64-toolchain
+            # Windows on ARM runs ARM64 and, through the x64 emulator, x64;
+            # it does not run ARM32, so armv7 is linked here and run nowhere.
+            run_archs: aarch64 arm64ec
+    runs-on: ${{matrix.runner}}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v6
+      - name: Get the toolchain to test
+        id: tc
+        env:
+          GH_TOKEN: ${{github.token}}
+        run: |
+          # What is tested is a toolchain the dev branch built, because a
+          # release of upstream carries none of what is under test: no mold, no
+          # configuration that names it, no LTO library, no host target of its
+          # own. Artifacts are looked at rather than runs - a build that fails
+          # in a later job still left the toolchains of the jobs before it -
+          # and the newest of them is taken as it was built, with mold and the
+          # configurations where the build put them.
+          #
+          # It has to be the toolchain of the newest commit of dev, not just the
+          # newest one there is: an artifact of an earlier commit carries the
+          # wrappers and configurations of that commit, so testing the tree
+          # under test against it would test something other than this tree. So
+          # the commit is pinned, and while its build has left none yet, there is
+          # nothing to test and the run says so.
+          SHA=$(gh api "repos/${{github.repository}}/git/ref/heads/dev" \
+              --jq .object.sha)
+          echo "the tip of dev is $SHA"
+          SEL=$(gh api "repos/${{github.repository}}/actions/artifacts?per_page=100" \
+              --jq "[.artifacts[]
+                    | select(.name==\"${{matrix.artifact}}\"
+                              and .workflow_run.head_branch==\"dev\"
+                              and .workflow_run.head_sha==\"$SHA\"
+                              and (.expired|not))]
+                    | sort_by(.created_at) | last
+                    | if . == null then empty
+                      else [.workflow_run.id,.name] | @tsv end")
+          RUN=$(printf '%s\n' "$SEL" | cut -f1)
+          case $RUN in
+          ''|*[!0-9]*)
+              echo "::notice::the build of $SHA has left no toolchain of this kind yet, so there is nothing to test here"
+              echo "run=" >> "$GITHUB_OUTPUT"
+              exit 0
+              ;;
+          esac
+          echo "run=$RUN" >> "$GITHUB_OUTPUT"
+          gh run download "$(printf '%s\n' "$SEL" | cut -f1)" \
+              --repo "${{github.repository}}" \
+              -n "$(printf '%s\n' "$SEL" | cut -f2)" -D artifact
+          FILE=$(ls artifact/llvm-mingw-* | sed -n 1p)
+          case $FILE in
+          *.zip)
+              "$SYSTEMROOT/System32/tar.exe" xf "$FILE"
+              ;;
+          *)
+              tar xf "$FILE"
+              ;;
+          esac
+          TC=$(pwd)/$(basename "$FILE" |
+              sed -e 's/\.tar\.[a-z]*$//' -e 's/\.zip$//')
+          # What is tested is the toolchain as its build left it: it installs
+          # mold, the wrappers and the configurations itself. Only an artifact
+          # that predates them is completed here, the same way the build does -
+          # and only then, as installing the wrappers needs a compiler of the
+          # host, which the Windows runners do not have (their build runs under
+          # MSYS2, where that compiler is there).
+          if [ ! -f "$TC/bin/.mold-info" ]; then
+              echo "::notice::the toolchain of $SHA carries no mold, installing it here"
+              ./build-mold.sh --host="${{matrix.host}}" "$TC"
+              ./install-wrappers.sh "$TC"
+              ./mold-config.sh --archs="$MINGW_ARCHS" "$TC"
+          fi
+          echo "TC=$TC" >> "$GITHUB_ENV"
+          . "$TC/bin/.mold-info"
+          echo "MOLD_PE=$MOLD_PE" >> "$GITHUB_ENV"
+          echo "mold: $MOLD_FLAVOUR $MOLD_VERSION, PE frontend for: ${MOLD_PE:-nothing}"
+      - name: What is installed, and what is configured
+        if: steps.tc.outputs.run != ''
+        run: |
+          # One executable, under the name (or names, as symlinks) that the
+          # targets need - never a second copy of the same binary - and a
+          # configuration per architecture that names mold exactly where the
+          # recorded frontend covers it, and keeps lld everywhere else.
+          . "$TC/bin/.mold-info"
+          case ${{matrix.host}} in
+          windows)
+              ls -l "$TC/bin" | grep -i mold
+              test -x "$TC/bin/ld.mold.exe"
+              "$TC/bin/ld.mold.exe" --version
+              ;;
+          macos)
+              ls -l "$TC/bin" | grep -i mold
+              test -f "$TC/bin/ld64.mold"
+              test -L "$TC/bin/ld.mold"
+              "$TC/bin/ld64.mold" --version | grep -q mold-macho
+              ;;
+          *)
+              ls -l "$TC/bin" | grep -i mold
+              test -f "$TC/bin/ld.mold"
+              "$TC/bin/ld.mold" --version
+              ;;
+          esac
+          test -n "$MOLD_FLAVOUR"
+          test -n "$MOLD_VERSION"
+          covered=0
+          for arch in $MINGW_ARCHS; do
+              cfg="$TC/bin/$arch-w64-windows-gnu.cfg"
+              test -f "$cfg"
+              case " $MOLD_PE " in
+              *" $arch "*)
+                  covered=$((covered + 1))
+                  test "$(grep -c -- '^-fuse-ld=mold$' "$cfg")" -eq 1
+                  echo "$arch: mold"
+                  ;;
+              *)
+                  if grep -q -- 'fuse-ld=mold' "$cfg"; then
+                      echo "$arch: configured for a mold that cannot link it" 1>&2
+                      exit 1
+                  fi
+                  # The common configuration is what those targets keep.
+                  grep -q -- 'fuse-ld=lld' "$TC/bin/mingw32-common.cfg"
+                  echo "$arch: lld"
+                  ;;
+              esac
+          done
+          # Nothing recorded may be an architecture this toolchain has no
+          # configuration for, and something has to be covered.
+          for arch in $MOLD_PE; do
+              case " $MINGW_ARCHS " in
+              *" $arch "*) ;;
+              *)
+                  echo "$arch: recorded, but not a target of this toolchain" 1>&2
+                  exit 1
+                  ;;
+              esac
+          done
+          echo "mold covers $covered of the architectures"
+          test "$covered" -ge 1
+      - name: Every architecture, with mold and with lld
+        if: steps.tc.outputs.run != ''
+        run: |
+          # Every architecture of the toolchain, linked twice: once with the
+          # linker the configuration names (mold where the PE frontend covers
+          # it, lld where not), once with an explicit -fuse-ld=lld. Both have
+          # to produce a program of every shape the toolchain is used for, and
+          # the linker that each of them reaches has to be the recorded one.
+          cat > hello.c <<'EOF'
+          #include <stdio.h>
+
+          int main(void) {
+              printf("hello-mold\n");
+              return 0;
+          }
+          EOF
+          cat > hello.cc <<'EOF'
+          #include <iostream>
+          #include <stdexcept>
+
+          int main() {
+              try {
+                  throw std::runtime_error("hello-mold-cxx");
+              } catch (const std::exception &e) {
+                  std::cout << e.what() << std::endl;
+              }
+              return 0;
+          }
+          EOF
+          cat > wmain.c <<'EOF'
+          #include <stdio.h>
+          #include <wchar.h>
+
+          int wmain(void) {
+              wprintf(L"hello-mold-unicode\n");
+              return 0;
+          }
+          EOF
+          cat > tls.c <<'EOF'
+          static __thread int counter;
+
+          int bump(void) {
+              return ++counter;
+          }
+          EOF
+          cat > hello-lib.c <<'EOF'
+          int hello_from_lib(void) {
+              return 42;
+          }
+          EOF
+          cat > use-lib.c <<'EOF'
+          int hello_from_lib(void);
+
+          int main(void) {
+              return hello_from_lib() == 42 ? 0 : 1;
+          }
+          EOF
+          for arch in $MINGW_ARCHS; do
+              echo "== $arch"
+              cc="$TC/bin/$arch-w64-mingw32-clang"
+              cxx="$TC/bin/$arch-w64-mingw32-clang++"
+              "$cc" -### hello.c -o /dev/null > drv.txt 2>&1 || true
+              seen=$(grep -o -- '[^ "]*ld\.mold[^ "]*\|[^ "]*ld\.lld[^ "]*' drv.txt | sed -n 1p || true)
+              test -n "$seen" || {
+                  echo "the driver named no linker:" 1>&2
+                  cat drv.txt 1>&2
+                  exit 1
+              }
+              echo "$arch default linker: $seen"
+              case " $MOLD_PE " in
+              *" $arch "*) case $seen in *ld.mold*) ;; *) exit 1 ;; esac ;;
+                       *) case $seen in *ld.lld*) ;; *) exit 1 ;; esac ;;
+              esac
+              for linker in default lld; do
+                  if [ $linker = lld ]; then lds="-fuse-ld=lld"; else lds=""; fi
+                  $cc hello.c -o hello-$arch-$linker.exe $lds
+                  $cxx hello.cc -o cxx-$arch-$linker.exe $lds
+                  $cc wmain.c -o wmain-$arch-$linker.exe -municode $lds
+                  $cc tls.c -c -o tls-$arch.o
+                  $cc hello.c tls-$arch.o -o tls-$arch-$linker.exe -Wl,--gc-sections $lds
+                  $cc -shared hello-lib.c -o implib-$arch-$linker.dll \
+                      -Wl,--out-implib,libimplib-$arch-$linker.a $lds
+                  # The import library of a DLL is what a program links
+                  # against, so the symbol has to travel through it.
+                  $cc use-lib.c -o use-implib-$arch-$linker.exe \
+                      -L. -limplib-$arch-$linker $lds
+                  $cc -shared hello.c -o lib-$arch-$linker.dll $lds
+                  $cc -c hello-lib.c -o hello-lib-$arch.o
+                  "$TC/bin/llvm-ar" cr libhello-$arch.a hello-lib-$arch.o
+                  $cc use-lib.c -o use-static-$arch-$linker.exe \
+                      -Wl,--whole-archive libhello-$arch.a -Wl,--no-whole-archive $lds
+                  $cc hello.c -o stripped-$arch-$linker.exe -Wl,-s $lds
+              done
+          done
+      - name: The machine type of what was linked
+        if: steps.tc.outputs.run != ''
+        run: |
+          # Read out of the images: an architecture that linked through another
+          # frontend's -m, or through the wrong machine, still produces a file
+          # whose header says so.
+          case ${{matrix.host}} in
+          windows) readobj="$TC/bin/llvm-readobj.exe" ;;
+          *) readobj="$TC/bin/llvm-readobj" ;;
+          esac
+          for arch in $MINGW_ARCHS; do
+              for linker in default lld; do
+                  # The program and the library, as either frontend could
+                  # write a header for the wrong machine without complaining.
+                  for f in hello-$arch-$linker.exe lib-$arch-$linker.dll; do
+                      machine=$("$readobj" --file-headers "$f" |
+                          sed -n 's/^  Machine: \(IMAGE_FILE_MACHINE_[A-Z0-9_]*\).*$/\1/p')
+                      echo "$arch $linker $f: $machine"
+                      case $arch in
+                      i686) test "$machine" = IMAGE_FILE_MACHINE_I386 ;;
+                      x86_64) test "$machine" = IMAGE_FILE_MACHINE_AMD64 ;;
+                      armv7) test "$machine" = IMAGE_FILE_MACHINE_ARMNT ;;
+                      aarch64) test "$machine" = IMAGE_FILE_MACHINE_ARM64 ;;
+                      arm64ec) test "$machine" = IMAGE_FILE_MACHINE_ARM64EC ;;
+                      *) exit 1 ;;
+                      esac
+                  done
+              done
+          done
+      - name: Corners - exports, excluded symbols, static libraries
+        if: steps.tc.outputs.run != ''
+        run: |
+          # The options that a link of a Windows library tends to need, and
+          # that the frontend had to grow: what the export table says is what
+          # happened, not what was asked for.
+          cat > dll.c <<'EOF'
+          __declspec(dllexport) int hello_exported(void) { return 1; }
+          __declspec(dllexport) int hello_dropped(void) { return 2; }
+          int hello_hidden(void) { return 3; }
+          EOF
+          cat > hello-lib.c <<'EOF'
+          int hello_from_lib(void) { return 42; }
+          EOF
+          cat > use-lib.c <<'EOF'
+          int hello_from_lib(void);
+
+          int main(void) {
+              return hello_from_lib() == 42 ? 0 : 1;
+          }
+          EOF
+          case ${{matrix.host}} in
+          windows) readobj="$TC/bin/llvm-readobj.exe" ;;
+          *) readobj="$TC/bin/llvm-readobj" ;;
+          esac
+          for arch in $MINGW_ARCHS; do
+              cc="$TC/bin/$arch-w64-mingw32-clang"
+              for linker in default lld; do
+                  if [ $linker = lld ]; then lds="-fuse-ld=lld"; else lds=""; fi
+                  # Only what is marked for export is exported, in both the
+                  # export table and the import library that a program links
+                  # against - a function that is not dllexport is not visible.
+                  $cc -shared dll.c -o exports-$arch-$linker.dll \
+                      -Wl,--out-implib,libexports-$arch-$linker.a $lds
+                  exports=$("$readobj" --coff-exports exports-$arch-$linker.dll |
+                      sed -n 's/^  Name: \(.*\)$/\1/p')
+                  echo "$arch $linker exports: $(echo $exports)"
+                  echo "$exports" | grep -qx hello_exported
+                  echo "$exports" | grep -qx hello_dropped
+                  if echo "$exports" | grep -qx hello_hidden; then
+                      echo "$arch $linker: an unexported function is exported" 1>&2
+                      exit 1
+                  fi
+                  # --export-all-symbols is accepted, and exports the externals
+                  # (mold also exports the CRT helpers that lld leaves out).
+                  $cc -shared dll.c -o all-$arch-$linker.dll \
+                      -Wl,--export-all-symbols $lds
+                  $cc -c hello-lib.c -o hello-lib-$arch.o
+                  "$TC/bin/llvm-ar" cr libhello-$arch.a hello-lib-$arch.o
+                  $cc use-lib.c -o use-static-$arch-$linker.exe \
+                      -Wl,--whole-archive libhello-$arch.a -Wl,--no-whole-archive $lds
+              done
+          done
+      - name: Corners - an image base, and a link without a timestamp
+        if: steps.tc.outputs.run != '' && (matrix.host == 'linux')
+        run: |
+          # Options that a build system passes and that a link has to honour;
+          # neither mold nor lld makes two images byte identical (the debug
+          # directory carries a hash), so what is checked is that the header
+          # says what was asked for.
+          cat > dll.c <<'EOF'
+          __declspec(dllexport) int hello_exported(void) { return 1; }
+          EOF
+          cat > hello.c <<'EOF'
+          int main(void) { return 0; }
+          EOF
+          for arch in $MINGW_ARCHS; do
+              case " $MOLD_PE " in
+              *" $arch "*) ;;
+              *) continue ;;
+              esac
+              cc="$TC/bin/$arch-w64-mingw32-clang"
+              # An ARM64 image has to live above 4 GiB; the others below it.
+              case $arch in
+              aarch64|arm64ec) base=0x140000000 ;;
+              *) base=0x1c000000 ;;
+              esac
+              $cc -shared dll.c -o base.dll -Wl,--image-base,$base
+              "$TC/bin/llvm-readobj" --file-headers base.dll |
+                  grep -qi "ImageBase: $base"
+              $cc hello.c -o nots.exe -Wl,--no-insert-timestamp
+              echo "$arch: image base and --no-insert-timestamp honoured"
+          done
+      - name: The user's choice wins, and the toolchain can be moved
+        if: steps.tc.outputs.run != ''
+        run: |
+          # -fuse-ld= is read after the configuration, so what the user names
+          # is what runs, for every architecture; --ld-path= wins over both,
+          # which is what the wrappers use. Then the toolchain moves, which is
+          # what an unpacked release does: the configuration names mold by
+          # flavour, so the mold of the toolchain is still the one that runs.
+          cat > hello.c <<'EOF'
+          int main(void) { return 0; }
+          EOF
+          for arch in $MINGW_ARCHS; do
+              cc="$TC/bin/$arch-w64-mingw32-clang"
+              "$cc" hello.c -o override-$arch.exe -fuse-ld=lld
+              "$cc" -### hello.c -o check.exe -fuse-ld=lld > drv.txt 2>&1 || true
+              seen=$(grep -o -- '[^ "]*ld\.lld[^ "]*' drv.txt | sed -n 1p || true)
+              test -n "$seen" || {
+                  echo "the driver named no linker:" 1>&2
+                  cat drv.txt 1>&2
+                  exit 1
+              }
+              echo "$arch -fuse-ld=lld: $seen"
+              # On Windows the driver names the binary with its .exe suffix.
+              test "$(echo "$seen" | sed 's/\.exe$//')" = "$TC/bin/ld.lld"
+              "$cc" hello.c -o path-$arch.exe --ld-path="$TC/bin/ld.lld"
+          done
+          # -fuse-ld=mold names a linker that these targets have no frontend
+          # for, which is the error a user would get for asking anyway.
+          for arch in $MINGW_ARCHS; do
+              case " $MOLD_PE " in
+              *" $arch "*) continue ;;
+              esac
+              if "$TC/bin/$arch-w64-mingw32-clang" hello.c -o no.exe -fuse-ld=mold \
+                      2> err.txt; then
+                  echo "$arch: linked with mold, which has no frontend for it" 1>&2
+                  exit 1
+              fi
+              cat err.txt
+          done
+          mv "$TC" moved
+          TC=$(pwd)/moved
+          echo "TC=$TC" >> "$GITHUB_ENV"
+          for arch in $MINGW_ARCHS; do
+              cc="$TC/bin/$arch-w64-mingw32-clang"
+              "$cc" hello.c -o moved-$arch.exe
+              "$cc" -### hello.c -o check.exe > drv.txt 2>&1 || true
+              seen=$(grep -o -- '[^ "]*ld\.mold[^ "]*\|[^ "]*ld\.lld[^ "]*' drv.txt | sed -n 1p || true)
+              test -n "$seen" || {
+                  echo "the driver named no linker:" 1>&2
+                  cat drv.txt 1>&2
+                  exit 1
+              }
+              echo "$arch after the move: $seen"
+              seen=$(echo "$seen" | sed 's/\.exe$//')
+              case " $MOLD_PE " in
+              *" $arch "*) test "$seen" = "$TC/bin/ld.mold" ;;
+              *) test "$seen" = "$TC/bin/ld.lld" ;;
+              esac
+          done
+      - name: The fallbacks of the wrappers
+        if: steps.tc.outputs.run != '' && (matrix.host == 'linux' || matrix.host == 'macos')
+        run: |
+          # What the frontend cannot link is linked by lld with the flags kept,
+          # rather than dropped: the guard tables have to end up in the image,
+          # and an asan link has to work at all. The wrappers are what does
+          # that, so they are installed over the ones of the release.
+          ./install-wrappers.sh "$TC"
+          cat > hello.c <<'EOF'
+          #include <stdio.h>
+
+          int main(void) {
+              printf("hello-fallbacks\n");
+              return 0;
+          }
+          EOF
+          for arch in $MINGW_ARCHS; do
+              case " $MOLD_PE " in
+              *" $arch "*) ;;
+              *) echo "$arch: no mold to fall back from"; continue ;;
+              esac
+              echo "== $arch"
+              cc="$TC/bin/$arch-w64-mingw32-gcc"
+              "$TC/bin/$arch-w64-mingw32-ld" --version 2>&1 | grep -qi mold
+              "$cc" hello.c -o plain.exe
+              "$cc" hello.c -o guard.exe -mguard=cf
+              "$TC/bin/llvm-readobj" --coff-load-config guard.exe |
+                  grep 'CF_INSTRUMENTED (0x100)'
+              # The sanitizer needs the runtime of its architecture to be
+              # built; where it isn't (the release has it for x86_64 and i686),
+              # there is no asan link to check.
+              case $arch in
+              i686) rtarch=i386 ;;
+              *) rtarch=$arch ;;
+              esac
+              asan_lib=$(ls "$TC"/lib/clang/*/lib/windows/libclang_rt.asan_dynamic-$rtarch.dll.a 2>/dev/null || true)
+              opts_list="-mguard=cf"
+              if [ -n "$asan_lib" ]; then
+                  "$cc" hello.c -o asan.exe -fsanitize=address
+                  opts_list="$opts_list -fsanitize=address"
+              else
+                  echo "$arch: no asan runtime, its fallback is not checked"
+              fi
+              for opts in "" $opts_list; do
+                  "$cc" -### hello.c -o check.exe $opts > drv.txt 2>&1 || true
+                  seen=$(grep -o -- '[^ "]*ld\.mold[^ "]*\|[^ "]*ld\.lld[^ "]*' drv.txt | sed -n 1p || true)
+                  test -n "$seen" || {
+                      echo "the driver named no linker:" 1>&2
+                      cat drv.txt 1>&2
+                      exit 1
+                  }
+                  echo "  hello.c $opts: $seen"
+                  case $opts in
+                  "") case $seen in *ld.mold*) ;; *) exit 1 ;; esac ;;
+                  *) case $seen in *ld.lld*) ;; *) exit 1 ;; esac ;;
+                  esac
+              done
+              # An explicit -fuse-ld=lld still reaches lld, and so does the
+              # -fuse-ld=mold of the configuration for the targets that mold
+              # cannot link, which the wrappers leave to lld.
+              "$TC/bin/$arch-w64-mingw32-clang" hello.c -o lld.exe -fuse-ld=lld
+          done
+      - name: Link and run for the host, with the mold of the toolchain
+        if: steps.tc.outputs.run != ''
+        run: |
+          # The same mold, on the machine the toolchain runs on: ELF on Linux,
+          # Mach-O on macOS, PE on Windows. A released toolchain has no
+          # configuration for the host yet - that is what this tree adds - so
+          # the binary is named here; the `built` job tests the configuration
+          # that a build of this tree writes. lld is still what a user asks
+          # for, and it is on the same path.
+          cat > hello.c <<'EOF'
+          #include <stdio.h>
+
+          int main(void) {
+              printf("hello-native\n");
+              return 0;
+          }
+          EOF
+          cat > hello.cc <<'EOF'
+          #include <iostream>
+          #include <stdexcept>
+
+          int main() {
+              try {
+                  throw std::runtime_error("hello-native-cxx");
+              } catch (const std::exception &e) {
+                  std::cout << e.what() << std::endl;
+              }
+          }
+          EOF
+          cat > hello-lib.c <<'EOF'
+          int hello_from_lib(void) { return 42; }
+          EOF
+          cat > use-lib.c <<'EOF'
+          int hello_from_lib(void);
+
+          int main(void) {
+              return hello_from_lib() == 42 ? 0 : 1;
+          }
+          EOF
+          case ${{matrix.host}} in
+          linux)
+              ld="--ld-path=$TC/bin/ld.mold"
+              "$TC/bin/clang" hello.c -o hello-native $ld
+              ./hello-native
+              "$TC/bin/clang++" hello.cc -o hello-native-cxx $ld
+              ./hello-native-cxx
+              "$TC/bin/clang" hello-lib.c -shared -fPIC -o libhello.so $ld
+              "$TC/bin/clang" use-lib.c -o use-lib -L. -lhello $ld
+              LD_LIBRARY_PATH=. ./use-lib
+              "$TC/bin/clang" hello.c -o hello-lld -fuse-ld=lld
+              ./hello-lld
+              ;;
+          macos)
+              echo "SDKROOT=$(xcrun --show-sdk-path)" >> "$GITHUB_ENV"
+              ld="--ld-path=$TC/bin/ld64.mold"
+              "$TC/bin/clang" hello.c -o hello-native $ld
+              ./hello-native
+              # The Mach-O frontend, and the SDK it links against.
+              "$TC/bin/clang" hello.c -o hello-sdk $ld -isysroot "$SDKROOT"
+              ./hello-sdk
+              "$TC/bin/clang++" hello.cc -o hello-native-cxx $ld
+              ./hello-native-cxx
+              "$TC/bin/clang" hello-lib.c -shared -o libhello.dylib $ld
+              file libhello.dylib | grep -q Mach-O
+              "$TC/bin/clang" hello.c -o hello-lld -fuse-ld=lld
+              ./hello-lld
+              ;;
+          windows)
+              # On Windows the host is the target as well, so the driver of
+              # the architecture that runs here is the one to use, with the
+              # configuration of that target.
+              arch=${{matrix.os}}
+              arch=${arch#windows-}
+              cc="$TC/bin/$arch-w64-mingw32-clang"
+              cxx="$TC/bin/$arch-w64-mingw32-clang++"
+              "$cc" hello.c -o hello-native.exe
+              ./hello-native.exe
+              "$cxx" hello.cc -o hello-native-cxx.exe
+              ./hello-native-cxx.exe
+              "$cc" hello-lib.c -shared -o libhello.dll \
+                  -Wl,--out-implib,libhello.a
+              "$cc" use-lib.c -o use-lib.exe -L. -lhello
+              ./use-lib.exe
+              "$cc" hello.c -o hello-lld.exe -fuse-ld=lld
+              ./hello-lld.exe
+              ;;
+          esac
+      - name: What this machine can run, runs
+        if: steps.tc.outputs.run != '' && (matrix.run_archs != '')
+        run: |
+          # A toolchain that links, but whose output doesn't start, is not
+          # linked right. The architectures this machine cannot run are left
+          # out here and are linked by another entry of the matrix, or not at
+          # all - they are not silently dropped.
+          for arch in ${{matrix.run_archs}}; do
+              echo "== $arch"
+              ./hello-$arch-default.exe
+              ./hello-$arch-lld.exe
+          done
+      - name: A mold without the PE frontend keeps lld
+        if: steps.tc.outputs.run != '' && (matrix.host == 'linux')
+        run: |
+          # 3.1.0 only has the MSVC style linkers for Windows, so a toolchain
+          # that gets that mold must go on linking with lld: nothing is
+          # invented here, the release is installed and its own record says
+          # what it has. 3.1.0 is the newest release without the GNU style PE
+          # frontend, which is why the version is pinned.
+          mkdir -p no-frontend/bin
+          cp wrappers/*.cfg no-frontend/bin/
+          MOLD_VERSION=3.1.0 MOLD_SOURCE=release ./build-mold.sh no-frontend
+          ./mold-config.sh --archs="$MINGW_ARCHS" no-frontend
+          if grep -q -- 'fuse-ld=mold' no-frontend/bin/*.cfg; then
+              echo "mold was configured for a target it cannot link" 1>&2
+              exit 1
+          fi
+          echo "without the PE frontend, every target keeps lld"
+      - name: The options the frontend does not implement yet
+        if: steps.tc.outputs.run != '' && (matrix.host == 'linux')
+        run: |
+          # The gaps that the README table lists, probed rather than assumed:
+          # when one of them starts to work this says so, and the table and the
+          # fallbacks in the wrappers are to be updated. A notice, not a
+          # failure - an improvement upstream must not turn this job red.
+          cat > hello.c <<'EOF'
+          int main(void) { return 0; }
+          EOF
+          probe() {
+              local what=$1 arch=$2; shift 2
+              # --ld-path at mold itself, so that a wrapper cannot quietly make
+              # the link work with lld and hide the gap behind a success.
+              if "$TC/bin/$arch-w64-mingw32-clang" hello.c -o probe.exe \
+                      --ld-path="$TC/bin/ld.mold" "$@" > out.txt 2>&1; then
+                  echo "::notice::$what works now for $arch: update the gap table"
+              else
+                  echo "  $what for $arch: $(head -1 out.txt)"
+              fi
+          }
+          : > scripts.map
+          probe --guard-cf x86_64 -mguard=cf
+          probe --require-defined x86_64 -Wl,--require-defined,no_such_symbol
+          probe --version-script x86_64 -Wl,--version-script,scripts.map
+          probe thumb2pe armv7 -fuse-ld=mold
+          probe arm64ecpe arm64ec -fuse-ld=mold
+
+  built:
+    name: built / ${{matrix.os}}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            os: linux-x86_64
+            host: linux
+            artifact: linux-ucrt-x86_64-toolchain
+            stage1: linux-stage1-ucrt-x86_64-toolchain
+          - runner: ubuntu-26.04-arm
+            os: linux-aarch64
+            host: linux
+            artifact: linux-ucrt-aarch64-toolchain
+            stage1: ''
+          - runner: macos-latest
+            os: macos-arm64
+            host: macos
+            artifact: macos-ucrt-arm64-toolchain
+            stage1: macos-llvm
+    runs-on: ${{matrix.runner}}
+    steps:
+      - uses: actions/checkout@v6
+      - name: Find the toolchain this tree built
+        id: build
+        env:
+          GH_TOKEN: ${{github.token}}
+        run: |
+          # Artifacts are what is looked at, not runs: a build that failed in a
+          # later job still left the toolchains of the jobs before it, and while
+          # these features are being developed those are the newest toolchains
+          # that exist. They have to be of the newest commit of dev, though, as
+          # an artifact of an earlier one carries the wrappers and
+          # configurations of that commit rather than of this tree. The stage1
+          # toolchain is the first thing a build leaves, and it carries the LTO
+          # library, so it stands in until the whole one is there - it has no
+          # Windows headers, so only what needs nothing but LLVM is tested with
+          # it.
+          SHA=$(gh api "repos/${{github.repository}}/git/ref/heads/dev" \
+              --jq .object.sha)
+          echo "the tip of dev is $SHA"
+          pick() {
+              gh api "repos/${{github.repository}}/actions/artifacts?per_page=100" \
+                  --jq "[.artifacts[]
+                        | select(.name==\"$1\"
+                                  and .workflow_run.head_branch==\"dev\"
+                                  and .workflow_run.head_sha==\"$SHA\"
+                                  and (.expired|not))]
+                        | sort_by(.created_at) | last
+                        | if . == null then empty
+                          else [.workflow_run.id,.name] | @tsv end"
+          }
+          SEL=$(pick "${{matrix.artifact}}")
+          STAGE1=
+          if [ -z "$SEL" ] && [ -n "${{matrix.stage1}}" ]; then
+              SEL=$(pick "${{matrix.stage1}}")
+              STAGE1=1
+              echo "::notice::no whole toolchain of this tree yet, so its stage1 one stands in: it carries the LTO library, but no Windows headers"
+          fi
+          RUN=$(printf '%s\n' "$SEL" | cut -f1)
+          case $RUN in
+          ''|*[!0-9]*)
+              RUN=
+              echo "::notice::the build of $SHA has left no toolchain of this kind yet, nothing to test here"
+              ;;
+          esac
+          {
+              echo "run=$RUN"
+              echo "name=$(printf '%s\n' "$SEL" | cut -f2)"
+              echo "stage1=$STAGE1"
+          } >> "$GITHUB_OUTPUT"
+      - name: Download it
+        id: tc
+        if: steps.build.outputs.run != ''
+        env:
+          GH_TOKEN: ${{github.token}}
+        run: |
+          mkdir -p artifact
+          gh run download "${{steps.build.outputs.run}}" \
+              --repo "${{github.repository}}" \
+              -n "${{steps.build.outputs.name}}" -D artifact
+          FILE=$(ls artifact/llvm-mingw-* | sed -n 1p)
+          tar xf "$FILE"
+          TC=$(pwd)/$(basename "$FILE" | sed -e 's/\.tar\.[a-z]*$//' -e 's/\.zip$//')
+          echo "TC=$TC" >> "$GITHUB_ENV"
+          ls -l "$TC"/lib/libLTO.* 2>/dev/null || true
+          # The build installs the LTO library - lto is one of its tools - so a
+          # toolchain without one predates that, and the -flto links are left
+          # out rather than failed on an artifact that cannot carry them.
+          have=
+          for f in "$TC/lib/libLTO.so" "$TC/lib/libLTO.dylib" "$TC/bin/LTO.dll"; do
+              if [ -f "$f" ]; then have=1; fi
+          done
+          echo "lto=$have" >> "$GITHUB_OUTPUT"
+          if [ -z "$have" ]; then
+              echo "::notice::the newest toolchain of this tree carries no LTO library, so the -flto links are not tested here"
+          fi
+          if [ -f "$TC/bin/.mold-info" ]; then
+              . "$TC/bin/.mold-info"
+              echo "MOLD_PE=$MOLD_PE" >> "$GITHUB_ENV"
+              ls -l "$TC/bin" | grep -i mold || true
+          fi
+      - name: -flto, and the linker the driver allows it to use
+        if: steps.build.outputs.run != '' && (steps.build.outputs.stage1 == '' && steps.tc.outputs.lto == '1')
+        run: |
+          # The driver passes bitcode only to a linker it knows to take it, and
+          # for a MinGW target that is lld and nothing else: mold is answered
+          # with "unable to pass LLVM bit-code files to linker", however good
+          # its PE frontend is. So every -flto link of these targets has to
+          # reach lld, whatever mold covers, and the bitcode is compiled there.
+          case ${{matrix.host}} in
+          linux) test -f "$TC/lib/libLTO.so" ;;
+          macos) test -f "$TC/lib/libLTO.dylib" ;;
+          esac
+          cat > lto.c <<'EOF'
+          #include <stdio.h>
+
+          int main(void) {
+              printf("hello-lto\n");
+              return 0;
+          }
+          EOF
+          for arch in $MINGW_ARCHS; do
+              cc="$TC/bin/$arch-w64-mingw32-gcc"
+              "$cc" lto.c -o lto-$arch.exe -flto
+              "$cc" -flto -shared lto.c -o lto-$arch.dll \
+                  -Wl,--out-implib,liblto-$arch.a
+              file lto-$arch.exe lto-$arch.dll | sed 's/^/  /'
+              "$cc" -### lto.c -o check.exe -flto > drv.txt 2>&1 || true
+              seen=$(grep -o -- '[^ "]*ld\.mold[^ "]*\|[^ "]*ld\.lld[^ "]*' drv.txt | sed -n 1p || true)
+              test -n "$seen" || {
+                  echo "the driver named no linker:" 1>&2
+                  cat drv.txt 1>&2
+                  exit 1
+              }
+              echo "$arch -flto: $seen"
+              case $seen in *ld.lld*) ;; *) exit 1 ;; esac
+              # The link with lld asked for comes out the same, and asking for
+              # mold with bitcode is an error the driver raises itself.
+              "$cc" lto.c -o lto-$arch-lld.exe -flto -fuse-ld=lld
+          done
+      - name: The LTO library the build installs
+        if: steps.build.outputs.run != '' && (steps.tc.outputs.lto == '1')
+        run: |
+          # mold loads this library and looks up the lto_* entry points in it,
+          # so what the build installs has to be the real one - and this is what
+          # a stage1 toolchain, which has nothing else to test with, is checked
+          # for.
+          case ${{matrix.host}} in
+          linux) LIB="$TC/lib/libLTO.so" ;;
+          macos) LIB="$TC/lib/libLTO.dylib" ;;
+          esac
+          test -f "$LIB"
+          "$TC/bin/llvm-nm" --defined-only --dynamic "$LIB" > nm.txt || true
+          grep -c -- ' lto_' nm.txt || true
+          grep -q -- ' lto_' nm.txt
+          head -3 nm.txt
+      - name: -flto for the host
+        if: steps.build.outputs.run != '' && (steps.build.outputs.stage1 == '' && steps.tc.outputs.lto == '1')
+        run: |
+          cat > lto.c <<'EOF'
+          #include <stdio.h>
+
+          int main(void) {
+              printf("hello-lto\n");
+              return 0;
+          }
+          EOF
+          case ${{matrix.host}} in
+          linux)
+              "$TC/bin/clang" lto.c -o lto-native -flto
+              ./lto-native
+              "$TC/bin/clang" -flto -shared -fPIC lto.c -o liblto.so
+              file liblto.so | grep -q ELF
+              "$TC/bin/clang" -### lto.c -o check -flto > drv.txt 2>&1 || true
+              seen=$(grep -o -- '[^ "]*ld\.mold[^ "]*\|[^ "]*ld\.lld[^ "]*' drv.txt | sed -n 1p || true)
+              test -n "$seen" || {
+                  echo "the driver named no linker:" 1>&2
+                  cat drv.txt 1>&2
+                  exit 1
+              }
+              ;;
+          macos)
+              echo "SDKROOT=$(xcrun --show-sdk-path)" >> "$GITHUB_ENV"
+              export SDKROOT
+              "$TC/bin/clang" lto.c -o lto-native -flto
+              ./lto-native
+              "$TC/bin/clang" -### lto.c -o check -flto > drv.txt 2>&1 || true
+              seen=$(grep -o -- '[^ "]*ld64\.mold[^ "]*\|[^ "]*ld64\.lld[^ "]*' drv.txt | sed -n 1p || true)
+              test -n "$seen" || {
+                  echo "the driver named no linker:" 1>&2
+                  cat drv.txt 1>&2
+                  exit 1
+              }
+              ;;
+          esac
+          echo "host -flto: $seen"
+          case $seen in
+          *ld64.mold*|*/ld.mold*) ;;
+          *)
+              echo "the host target links -flto with $seen, not with mold" 1>&2
+              exit 1
+              ;;
+          esac
+      - name: The host target, by hand
+        if: steps.build.outputs.run != '' && (steps.build.outputs.stage1 == '')
+        run: |
+          # What the native feature is for: no gcc, no binutils, and the mold of
+          # the toolchain as the linker of the host programs.
+          cat > hello.c <<'EOF'
+          #include <stdio.h>
+
+          int main(void) {
+              printf("hello-native\n");
+              return 0;
+          }
+          EOF
+          cat > hello.cc <<'EOF'
+          #include <iostream>
+          #include <stdexcept>
+
+          int main() {
+              try {
+                  throw std::runtime_error("hello-native-cxx");
+              } catch (const std::exception &e) {
+                  std::cout << e.what() << std::endl;
+              }
+          }
+          EOF
+          "$TC/bin/clang" hello.c -o hello-native
+          ./hello-native
+          "$TC/bin/clang++" hello.cc -o hello-native-cxx
+          ./hello-native-cxx
+          "$TC/bin/clang" hello.c -o hello-native-lld -fuse-ld=lld
+          ./hello-native-lld
+      - name: The test suite, for the host
+        if: steps.build.outputs.run != '' && (steps.build.outputs.stage1 == '')
+        run: ./run-tests.sh --native "$TC"

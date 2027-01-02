@@ -13,6 +13,7 @@
 /toolchain
 /zlib-ng
 /zstd
+/mold-*
 
 #==============================================================================#
 # Directories to ignore (do not add trailing '/'s, they skip symlinks).

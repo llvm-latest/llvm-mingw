@@ -186,14 +186,63 @@ else
     esac
 fi
 
-# use mold linker by default on Linux
+# Use the mold linker by default, where it can link what this build produces:
+# build-all.sh installs the bundled one into the prefix and puts it on the
+# PATH, and a mold installed on the host counts too.
+#
+# It is named with --ld-path= rather than -fuse-ld=mold: cmake hands these
+# flags to the driver as a string, so a path that names the binary itself
+# (ld.mold, ld64.mold, ld.mold.exe) works for ELF, Mach-O and PE alike, and it
+# takes precedence over the -fuse-ld= that LLVM_USE_LINKER adds, which is what
+# this build passes elsewhere. The GNU style PE frontend that the MinGW targets
+# need is on mold's main branch only (see build-mold.sh), for x86_64, i686 and
+# aarch64; which architectures the installed mold covers is in bin/.mold-info,
+# and without it the Windows binaries keep lld.
+
+MOLD_LINKER=
+MOLD_PE=
+if [ -f "$PREFIX/bin/.mold-info" ]; then
+    . "$PREFIX/bin/.mold-info"
+fi
 if [ -z "${USE_LINKER:-}" ]; then
-    if [ "$(uname)" = "Linux" ] && [ -z "$TARGET_WINDOWS" ]; then
-        USE_LINKER="mold"
-    # elif [ "$(uname)" = "Darwin" ]; then
-    #     USE_LINKER="mold"
-    # elif [ -n "$TARGET_WINDOWS" ]; then
-    #     USE_LINKER="mold"
+    case $(uname) in
+    Darwin)
+        MOLD_LINKER="$PREFIX/bin/ld64.mold"
+        ;;
+    MINGW*)
+        MOLD_LINKER="$PREFIX/bin/ld.mold.exe"
+        ;;
+    *)
+        MOLD_LINKER="$PREFIX/bin/ld.mold"
+        ;;
+    esac
+    if [ ! -x "$MOLD_LINKER" ]; then
+        MOLD_LINKER=$(command -v "$(basename "$MOLD_LINKER")" || true)
+    fi
+    if [ -n "$TARGET_WINDOWS" ]; then
+        case ${HOST:-$(uname -m)} in
+        *-w64-mingw32)
+            MOLD_TARGET_ARCH=${HOST%%-w64-mingw32}
+            ;;
+        *)
+            MOLD_TARGET_ARCH=$(uname -m)
+            ;;
+        esac
+        case $MOLD_TARGET_ARCH in
+        arm64)
+            MOLD_TARGET_ARCH=aarch64
+            ;;
+        amd64)
+            MOLD_TARGET_ARCH=x86_64
+            ;;
+        esac
+        case " $MOLD_PE " in
+        *" $MOLD_TARGET_ARCH "*)
+            ;;
+        *)
+            MOLD_LINKER=
+            ;;
+        esac
     fi
 fi
 
@@ -217,7 +266,24 @@ else
     esac
 fi
 
+# cmake passes these flags on to a native Windows clang, which knows D:/... and
+# not the /d/... that the shell here works with; the conversion is a plain
+# substitution, done without asking cygpath or any other tool.
+case $(uname) in
+MINGW*)
+    case $MOLD_LINKER in
+    /?/*) MOLD_LINKER=$(echo "$MOLD_LINKER" | sed 's|^/\([a-zA-Z]\)/|\1:/|') ;;
+    esac
+    ;;
+esac
+
 CMAKEFLAGS="$LLVM_CMAKEFLAGS"
+
+if [ -n "$MOLD_LINKER" ]; then
+    CMAKEFLAGS="$CMAKEFLAGS -DCMAKE_EXE_LINKER_FLAGS=--ld-path=$MOLD_LINKER"
+    CMAKEFLAGS="$CMAKEFLAGS -DCMAKE_SHARED_LINKER_FLAGS=--ld-path=$MOLD_LINKER"
+    CMAKEFLAGS="$CMAKEFLAGS -DCMAKE_MODULE_LINKER_FLAGS=--ld-path=$MOLD_LINKER"
+fi
 
 if [ -n "$HOST" ] && [ "$(uname)" != "Darwin" ]; then
     ARCH="${HOST%%-*}"
@@ -483,7 +549,7 @@ cmake \
     -DLLVM_INSTALL_TOOLCHAIN_ONLY=$TOOLCHAIN_ONLY \
     -DLLVM_LINK_LLVM_DYLIB=$LINK_DYLIB \
     -DCLANG_ENABLE_CIR=OFF \
-    -DLLVM_TOOLCHAIN_TOOLS="llvm-ar;llvm-ranlib;llvm-objdump;llvm-rc;llvm-cvtres;llvm-nm;llvm-strings;llvm-readobj;llvm-dlltool;llvm-pdbutil;llvm-objcopy;llvm-strip;llvm-cov;llvm-profdata;llvm-addr2line;llvm-symbolizer;llvm-windres;llvm-ml;llvm-readelf;llvm-size;llvm-cxxfilt;llvm-lib" \
+    -DLLVM_TOOLCHAIN_TOOLS="llvm-ar;llvm-ranlib;llvm-objdump;llvm-rc;llvm-cvtres;llvm-nm;llvm-strings;llvm-readobj;llvm-dlltool;llvm-pdbutil;llvm-objcopy;llvm-strip;llvm-cov;llvm-profdata;llvm-addr2line;llvm-symbolizer;llvm-windres;llvm-ml;llvm-readelf;llvm-size;llvm-cxxfilt;llvm-lib;lto" \
     -DLLVM_VERSION_SUFFIX="" \
     ${HOST+-DLLVM_HOST_TRIPLE=$HOST} \
     -DLLVM_BUILD_INSTRUMENTED=$INSTRUMENTED \

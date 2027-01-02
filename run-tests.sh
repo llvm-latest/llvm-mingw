@@ -77,6 +77,30 @@ if [ -n "$NATIVE_ONLY" ]; then
         export SDKROOT
     fi
 
+    # Mach-O is linked by the Mach-O frontend of mold, which build-mold.sh
+    # installs as ld64.mold; the ELF and COFF frontend of the same binary
+    # (ld.mold) can't link Mach-O, and neither may be silently passed over for
+    # ld64.lld. The bitcode of -flto is compiled by that frontend as well, with
+    # the libLTO.dylib that it finds in lib next to its bin, so it stays mold
+    # there too - where the toolchain carries the library.
+    if [ -x "$PREFIX/bin/ld64.mold" ]; then
+        for lto in "" -flto; do
+            if [ -n "$lto" ] && [ ! -f "$PREFIX/lib/libLTO.dylib" ]; then
+                continue
+            fi
+            lto_ld=$(echo "int main(void) { return 0; }" |
+                "$PREFIX/bin/clang" -x c - $lto -o /dev/null -### 2>&1 |
+                grep -o -- '[^ "]*ld64\.[a-z]*' | head -1)
+            case $lto_ld in
+            *ld64.mold) ;;
+            *)
+                echo "error: the native target${lto:+ with $lto} links with $lto_ld, not with mold" 1>&2
+                exit 1
+                ;;
+            esac
+        done
+    fi
+
     # Whether the binaries that the toolchain builds run here as they are, or
     # have to be emulated - e.g. an aarch64 toolchain on an x86_64 builder, run
     # under qemu. That matters for the sanitizer checks below.
@@ -481,12 +505,36 @@ for arch in $ARCHS; do
         COPYARG="COPY=$COPY"
     fi
 
+    # The -flto links reach lld, not mold: the driver passes bitcode only to a
+    # linker it knows to take it, which for a MinGW target is -fuse-ld=lld
+    # (clang/lib/Driver/ToolChains/CommonArgs.cpp), and answers mold with
+    # "unable to pass LLVM bit-code files to linker". The wrapper of the
+    # toolchain keeps those links on lld, so check that it does, rather than
+    # letting a regression hide behind the fallback.
+    if [ -e "$PREFIX/bin/ld.lld$TOOLEXT" ] || [ -e "$PREFIX/bin/ld.lld.exe" ]; then
+        lto_linker=$(echo "int main(){}" |
+            "$arch-w64-mingw32-gcc" -x c - -flto -o /dev/null -### 2>&1 |
+            grep -o -- '[^ "]*ld\.lld[^ "]*' | sed -n 1p || true)
+        case $lto_linker in
+        *ld.lld*) ;;
+        *)
+            echo "error: -flto for $arch links with '$lto_linker', not with lld" 1>&2
+            exit 1
+            ;;
+        esac
+    fi
+
     TEST_DIR="$arch"
     [ -z "$CLEAN" ] || rm -rf $TEST_DIR
     mkdir -p $TEST_DIR
     cd $TEST_DIR
-    $MAKE -f ../Makefile ARCH=$arch HAVE_UWP=$HAVE_UWP HAVE_CFGUARD=$HAVE_CFGUARD HAVE_ASAN=$HAVE_ASAN HAVE_UBSAN=$HAVE_UBSAN HAVE_OPENMP=$HAVE_OPENMP NATIVE=$NATIVE RUNTIMES_SRC=$PREFIX/$prefix_arch-w64-mingw32/bin clean
-    $MAKE -f ../Makefile ARCH=$arch HAVE_UWP=$HAVE_UWP HAVE_CFGUARD=$HAVE_CFGUARD HAVE_ASAN=$HAVE_ASAN HAVE_UBSAN=$HAVE_UBSAN HAVE_OPENMP=$HAVE_OPENMP NATIVE=$NATIVE RUNTIMES_SRC=$PREFIX/$prefix_arch-w64-mingw32/bin RUN="$RUN" $COPYARG $MAKEOPTS -j$CORES $TARGET
+    # The -flto tests link once with the linker the configuration names and
+    # once with lld explicitly, which is what LLD_PATH points at.
+    LLD_PATH=$PREFIX/bin/ld.lld$TOOLEXT
+    [ -e "$LLD_PATH" ] || LLD_PATH=$PREFIX/bin/ld.lld.exe
+    [ -e "$LLD_PATH" ] || LLD_PATH=
+    $MAKE -f ../Makefile ARCH=$arch HAVE_UWP=$HAVE_UWP HAVE_CFGUARD=$HAVE_CFGUARD HAVE_ASAN=$HAVE_ASAN HAVE_UBSAN=$HAVE_UBSAN HAVE_OPENMP=$HAVE_OPENMP NATIVE=$NATIVE RUNTIMES_SRC=$PREFIX/$prefix_arch-w64-mingw32/bin LLD_PATH="$LLD_PATH" clean
+    $MAKE -f ../Makefile ARCH=$arch HAVE_UWP=$HAVE_UWP HAVE_CFGUARD=$HAVE_CFGUARD HAVE_ASAN=$HAVE_ASAN HAVE_UBSAN=$HAVE_UBSAN HAVE_OPENMP=$HAVE_OPENMP NATIVE=$NATIVE RUNTIMES_SRC=$PREFIX/$prefix_arch-w64-mingw32/bin LLD_PATH="$LLD_PATH" RUN="$RUN" $COPYARG $MAKEOPTS -j$CORES $TARGET
     cd ..
 done
 

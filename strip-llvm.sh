@@ -138,7 +138,10 @@ for i in amdgpu-arch bugpoint c-index-test clang-* clangd clangd-* darwin-debug 
         ;;
     ld64.lld|wasm-ld|dsymutil)
         # Keep ld64.lld in a native toolchain: the Mach-O targets it links are
-        # built with the host tools there, and mold has no Mach-O frontend.
+        # built with the host tools there, and it is the linker they use where
+        # the toolchain has no mold for the machine (the macOS builds of mold
+        # are arm64 only), or where the link asks for something the beta
+        # Mach-O frontend of mold doesn't do yet.
         # dsymutil likewise belongs to developing for the host on macOS, where
         # the debug information of a binary is collected into its .dSYM.
         if [ -n "$NATIVE" ] && [ "$basename" != "wasm-ld" ]; then

@@ -211,8 +211,6 @@ jobs:
           ./build-libcxx.sh --native $PREFIX
           ./build-openmp.sh --native $PREFIX
           ./install-wrappers.sh --native $PREFIX
-      - name: Run the native tests
-        run: ./run-tests.sh --native $(pwd)/install/llvm-mingw
       - name: Report the size of the native target
         run: |
           PREFIX=$(pwd)/install/llvm-mingw
@@ -299,10 +297,6 @@ jobs:
           ./build-libcxx.sh --native $PREFIX
           ./build-openmp.sh --native $PREFIX
           ./install-wrappers.sh --native $PREFIX
-      - name: Run the native tests
-        env:
-          QEMU_LD_PREFIX: /usr/aarch64-linux-gnu
-        run: ./run-tests.sh --native $(pwd)/install/llvm-mingw
       - name: Report the size of the native target
         run: |
           PREFIX=$(pwd)/install/llvm-mingw
@@ -469,8 +463,6 @@ jobs:
           ./build-libcxx.sh --native $PREFIX
           ./build-openmp.sh --native $PREFIX
           ./install-wrappers.sh --native $PREFIX
-      - name: Run the native tests
-        run: ./run-tests.sh --native $(pwd)/install/llvm-mingw
       - name: Report the size of the native target
         run: |
           PREFIX=$(pwd)/install/llvm-mingw

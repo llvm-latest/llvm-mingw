@@ -113,10 +113,14 @@ else
     LDFLAGS="$LDFLAGS -Wl,-s -Wl,--gc-sections"
 fi
 
-# check mold linker on Linux
-if [ "$(uname)" = "Linux" ] && [ -z "$TARGET_WINDOWS" ]; then
-    if command -v mold >/dev/null; then
-        LDFLAGS="$LDFLAGS -fuse-ld=mold"
+# Where mold is installed for this architecture, the toolchain links these
+# wrappers with it through the compiler driver; the clang configuration names
+# the same linker for the MinGW targets (-fuse-ld=mold). A native msys build
+# links with the gcc of msys2 instead, which has no mold of this toolchain.
+if [ -z "$HOST" ]; then
+    if [ -x "$PREFIX/bin/ld.mold" ] || [ -x "$PREFIX/bin/ld64.mold" ] ||
+        command -v ld.mold >/dev/null || command -v ld64.mold >/dev/null; then
+        LDFLAGS="$LDFLAGS -fuse-ld=mold -B$PREFIX/bin"
     fi
 fi
 

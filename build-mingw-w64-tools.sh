@@ -18,6 +18,14 @@ set -e
 
 . ./logging.sh
 
+# configure keeps the output of a compiler it can't use in config.log; the
+# build logs are what we see, so print it before giving up.
+configure_failed() {
+    echo "===== config.log of $PWD"
+    cat config.log
+    exit 1
+}
+
 unset HOST
 
 while [ $# -gt 0 ]; do
@@ -119,7 +127,7 @@ cd mingw-w64-tools/gendef
 [ -z "$CLEAN" ] || rm -rf build${CROSS_NAME}
 mkdir -p build${CROSS_NAME}
 cd build${CROSS_NAME}
-../configure --prefix="$PREFIX" $CONFIGFLAGS
+../configure --prefix="$PREFIX" $CONFIGFLAGS || configure_failed
 $MAKE -j$CORES
 $MAKE install-strip
 mkdir -p "$PREFIX/share/gendef"
@@ -128,7 +136,7 @@ cd ../../widl
 [ -z "$CLEAN" ] || rm -rf build${CROSS_NAME}
 mkdir -p build${CROSS_NAME}
 cd build${CROSS_NAME}
-../configure --prefix="$PREFIX" --target=$ANY_ARCH-w64-mingw32 --with-widl-includedir="$INCLUDEDIR" $CONFIGFLAGS
+../configure --prefix="$PREFIX" --target=$ANY_ARCH-w64-mingw32 --with-widl-includedir="$INCLUDEDIR" $CONFIGFLAGS || configure_failed
 $MAKE -j$CORES
 $MAKE install-strip
 mkdir -p "$PREFIX/share/widl"
