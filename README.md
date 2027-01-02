@@ -20,6 +20,10 @@ __Add some missing features and several improvements.__
 - Support for building for the native (host) target on Linux and macOS with
   the same toolchain - usable as the system compiler, C++ builds included:
   `./build-all.sh --native <target-dir>`
+- Build the Linux toolchain against the sysroot of an old glibc, so that its
+  binaries run on the distributions that are still around: glibc 2.17 on
+  x86_64 and 2.28 on aarch64, from the packages of the distribution that has
+  them, downloaded rather than built; `./build-all.sh --glibc-sysroot=<version>`
 
 LLVM MinGW
 ==========
@@ -361,6 +365,39 @@ scripts aren't available. And it opens a `/DEFAULTLIB:foo.lib` from an object
 by that exact name, where `lld` tries `libfoo.a` as well, so that build adds
 the `synchronization.lib` the Windows wait code asks for next to the
 `libsynchronization.a` that mingw-w64 ships.
+
+glibc baseline
+--------------
+
+A toolchain built on the newest Ubuntu asks for the glibc of that Ubuntu, so
+its binaries don't run on systems that are older than the distribution it was
+built on. The Linux builds therefore link against the sysroot of an old
+distribution: `install-glibc-sysroot.sh` downloads the `libc6`, `libc6-dev` and
+`linux-libc-dev` packages of that distribution for the architecture and unpacks
+them into `<prefix>/<triple>/`, which is what the build passes to the compiler
+as `--sysroot` and what the installed toolchain's wrapper uses as well, so what
+is built with the toolchain asks for the same old glibc.
+
+    ./build-all.sh --glibc-sysroot=2.17 --native <target-dir>
+    ./install-glibc-sysroot.sh <target-dir> --version=2.28 --host=aarch64-unknown-linux-gnu
+
+The version defaults to 2.17, the oldest glibc that has packages for x86_64;
+aarch64 came later than that, so an aarch64 build defaults to 2.28, the glibc of
+Debian 10 and of manylinux_2_28, and `--glibc-sysroot=` names the one to use.
+Nothing is built from source - the `.deb` files of the distribution are
+unpacked, which also gives the matching `ld.so`, headers and static libraries.
+
+The sysroot is the plain directory `<prefix>/<triple>/`, with a
+`.glibc-version` in it that records what it holds. The wrapper that the native
+build is installed with points `--sysroot` at it when it is there, so a
+toolchain that carries one needs no option. `check-glibc-baseline.sh` reports
+the newest glibc that a binary, or a directory of them, asks for:
+
+    ./check-glibc-baseline.sh --max=2.17 <target-dir>/bin
+
+`--no-glibc-sysroot` builds against the glibc of the build machine instead, for
+comparing. The CI does the check on what the toolchain builds, for the
+programs, the libraries and the bundled libc++ of the host.
 
 Building in MSYS2
 -----------------

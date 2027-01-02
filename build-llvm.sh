@@ -384,6 +384,18 @@ else
     fi
 fi
 
+# Link the host binaries against the glibc sysroot of the old distribution
+# rather than against the glibc of the build machine. That needs the libc++ of
+# the toolchain for the host, as the libstdc++ of the build machine asks for
+# the glibc that it was built with.
+if [ -z "$HOST" ] && [ "$(uname)" = "Linux" ] && [ -n "$GLIBC_SYSROOT" ] &&
+   [ -d "$PREFIX/include/c++/v1" ]; then
+    CMAKEFLAGS="$CMAKEFLAGS -DCMAKE_C_FLAGS=--sysroot=$GLIBC_SYSROOT"
+    CMAKEFLAGS="$CMAKEFLAGS -DCMAKE_CXX_FLAGS=--sysroot=$GLIBC_SYSROOT"
+    CMAKEFLAGS="$CMAKEFLAGS -DCMAKE_EXE_LINKER_FLAGS=--sysroot=$GLIBC_SYSROOT"
+    CMAKEFLAGS="$CMAKEFLAGS -DLLVM_ENABLE_LIBCXX=ON"
+fi
+
 if [ -n "$WITH_ZLIB" ]; then
     CMAKEFLAGS="$CMAKEFLAGS -DLLVM_ENABLE_ZLIB=FORCE_ON"
     ZLIB_INCLUDE_DIR="$PREFIX/include/zlib-ng"

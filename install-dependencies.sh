@@ -34,12 +34,24 @@ deb [arch=arm64] https://ports.ubuntu.com/ubuntu-ports/ devel-security main rest
 deb [arch=arm64] https://ports.ubuntu.com/ubuntu-ports/ devel-updates main restricted universe multiverse
 EOF
     else
+        # The builders are amd64 or arm64; the second one gets its packages
+        # from the ports of Ubuntu, which is where its architecture lives.
+        case $(dpkg --print-architecture) in
+        arm64 | armhf)
+            UBUNTU=https://ports.ubuntu.com/ubuntu-ports/
+            APT_ARCH=arm64
+            ;;
+        *)
+            UBUNTU=https://archive.ubuntu.com/ubuntu/
+            APT_ARCH=amd64v3
+            ;;
+        esac
         sudo tee /etc/apt/sources.list > /dev/null <<EOF
-deb [arch=amd64v3] https://archive.ubuntu.com/ubuntu/ devel main restricted universe multiverse
-deb [arch=amd64v3] https://archive.ubuntu.com/ubuntu/ devel-backports main restricted universe multiverse
-deb [arch=amd64v3] https://archive.ubuntu.com/ubuntu/ devel-proposed main restricted universe multiverse
-deb [arch=amd64v3] https://archive.ubuntu.com/ubuntu/ devel-security main restricted universe multiverse
-deb [arch=amd64v3] https://archive.ubuntu.com/ubuntu/ devel-updates main restricted universe multiverse
+deb [arch=$APT_ARCH] $UBUNTU devel main restricted universe multiverse
+deb [arch=$APT_ARCH] $UBUNTU devel-backports main restricted universe multiverse
+deb [arch=$APT_ARCH] $UBUNTU devel-proposed main restricted universe multiverse
+deb [arch=$APT_ARCH] $UBUNTU devel-security main restricted universe multiverse
+deb [arch=$APT_ARCH] $UBUNTU devel-updates main restricted universe multiverse
 EOF
     fi
 

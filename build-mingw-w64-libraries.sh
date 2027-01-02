@@ -51,11 +51,6 @@ if [ -f "$PREFIX/bin/.mold-info" ]; then
     . "$PREFIX/bin/.mold-info"
 fi
 
-# The bundled lld, which the fallbacks below name: a Windows package has it as
-# ld.lld.exe, other platforms as ld.lld.
-LLD_BIN=$PREFIX/bin/ld.lld
-[ -x "$LLD_BIN" ] || LLD_BIN=$PREFIX/bin/ld.lld.exe
-
 : ${CORES:=$(nproc 2>/dev/null)}
 : ${CORES:=$(sysctl -n hw.ncpu 2>/dev/null)}
 : ${CORES:=4}
@@ -97,7 +92,7 @@ for lib in winpthreads winstorecompat; do
         *" $arch "*)
             if [ -n "$arch_cfguard$arch_arm64x" ]; then
                 echo "Linking $lib for $arch with lld, mold has no --guard-cf or arm64xpe"
-                arch_ldflags="--ld-path=$LLD_BIN"
+                arch_ldflags="--ld-path=$PREFIX/bin/ld.lld"
             fi
             ;;
         esac

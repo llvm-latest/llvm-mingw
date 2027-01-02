@@ -59,11 +59,6 @@ if [ -f "$PREFIX/bin/.mold-info" ]; then
     . "$PREFIX/bin/.mold-info"
 fi
 
-# The bundled lld, which the fallbacks below name: a Windows package has it as
-# ld.lld.exe, other platforms as ld.lld.
-LLD_BIN=$PREFIX/bin/ld.lld
-[ -x "$LLD_BIN" ] || LLD_BIN=$PREFIX/bin/ld.lld.exe
-
 : ${ARCHS:=${TOOLCHAIN_ARCHS-i686 x86_64 armv7 aarch64 arm64ec}}
 
 if [ -n "$NATIVE" ]; then
@@ -126,7 +121,7 @@ for arch in $ARCHS; do
     *" $arch "*)
         if [ -n "$arch_cfguard$arch_arm64x" ]; then
             echo "Linking the $arch runtimes with lld, mold has no --guard-cf or arm64xpe"
-            arch_ldflags="--ld-path=$LLD_BIN"
+            arch_ldflags="--ld-path=$PREFIX/bin/ld.lld"
         fi
         ;;
     esac
@@ -218,6 +213,18 @@ if [ -n "$NATIVE" ]; then
     *)
         NATIVE_RUNTIMES="libunwind;libcxxabi;libcxx"
         NATIVE_UNWINDER_FLAGS="-DLIBCXXABI_USE_LLVM_UNWINDER=ON"
+        # Ask for the glibc of the old distribution, not for that of the build
+        # machine. cmake's check for a working compiler links against the
+        # libstdc++ of the build machine, which is not in the sysroot, so that
+        # check is skipped.
+        if [ -n "$GLIBC_SYSROOT" ]; then
+            CMAKEFLAGS="$CMAKEFLAGS -DCMAKE_C_FLAGS=--sysroot=$GLIBC_SYSROOT"
+            CMAKEFLAGS="$CMAKEFLAGS -DCMAKE_CXX_FLAGS=--sysroot=$GLIBC_SYSROOT"
+            CMAKEFLAGS="$CMAKEFLAGS -DCMAKE_EXE_LINKER_FLAGS=--sysroot=$GLIBC_SYSROOT"
+            CMAKEFLAGS="$CMAKEFLAGS -DCMAKE_SHARED_LINKER_FLAGS=--sysroot=$GLIBC_SYSROOT"
+            CMAKEFLAGS="$CMAKEFLAGS -DCMAKE_C_COMPILER_WORKS=TRUE"
+            CMAKEFLAGS="$CMAKEFLAGS -DCMAKE_CXX_COMPILER_WORKS=TRUE"
+        fi
         NATIVE_LIBUNWIND_FLAGS="-DLIBUNWIND_USE_COMPILER_RT=TRUE -DLIBUNWIND_ENABLE_SHARED=$BUILD_SHARED -DLIBUNWIND_ENABLE_STATIC=$BUILD_STATIC"
         NATIVE_DEPLOYMENT_FLAGS=
         ;;

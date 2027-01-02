@@ -54,11 +54,6 @@ if [ -f "$PREFIX/bin/.mold-info" ]; then
     . "$PREFIX/bin/.mold-info"
 fi
 
-# The bundled lld, which the fallbacks below name: a Windows package has it as
-# ld.lld.exe, other platforms as ld.lld.
-LLD_BIN=$PREFIX/bin/ld.lld
-[ -x "$LLD_BIN" ] || LLD_BIN=$PREFIX/bin/ld.lld.exe
-
 : ${ARCHS:=${TOOLCHAIN_ARCHS-i686 x86_64 armv7 aarch64 arm64ec}}
 
 if [ -n "$NATIVE" ]; then
@@ -114,7 +109,7 @@ for arch in $ARCHS; do
     *" $arch "*)
         if [ -n "$arch_cfguard$arch_arm64x" ]; then
             echo "Linking the $arch OpenMP runtime with lld, mold has no --guard-cf or arm64xpe"
-            arch_ldflags="--ld-path=$LLD_BIN"
+            arch_ldflags="--ld-path=$PREFIX/bin/ld.lld"
         fi
         ;;
     esac
@@ -171,6 +166,16 @@ if [ -n "$NATIVE" ]; then
     # command line arguments for every single object file.
     NATIVE_CXXFLAGS="-stdlib=libc++"
     NATIVE_LDFLAGS="-L$PREFIX/lib -Wl,-rpath,$PREFIX/lib"
+    # Ask for the glibc of the old distribution, not for that of the build
+    # machine, which is what libgomp would otherwise ask for.
+    if [ "$(uname)" = Linux ] && [ -n "$GLIBC_SYSROOT" ]; then
+        NATIVE_CXXFLAGS="$NATIVE_CXXFLAGS --sysroot=$GLIBC_SYSROOT"
+        NATIVE_LDFLAGS="$NATIVE_LDFLAGS --sysroot=$GLIBC_SYSROOT -lm -lrt -lpthread -ldl"
+        # See build-libcxx.sh: the libstdc++ of the build machine, which
+        # clang++ would use to check itself, is not in the sysroot.
+        CMAKEFLAGS="$CMAKEFLAGS -DCMAKE_C_COMPILER_WORKS=TRUE"
+        CMAKEFLAGS="$CMAKEFLAGS -DCMAKE_CXX_COMPILER_WORKS=TRUE"
+    fi
 
     # On macOS, build the runtime for the same minimum OS version as the rest,
     # rather than for the version of the build machine: the deployment target

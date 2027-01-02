@@ -109,6 +109,12 @@ if [ -n "$NATIVE" ] && [ -z "$SYSROOT" ] && [ -n "$TRIPLE" ] && \
 fi
 if [ -n "$NATIVE" ] && [ -n "$SYSROOT" ]; then
     set -- --sysroot="$SYSROOT" "$@"
+    if [ "$RESLIB" != darwin ] && [ -f "$SYSROOT/.glibc-version" ]; then
+        # An old glibc keeps the math, realtime, thread and dlopen calls in
+        # libraries of their own; a macOS SDK has none of them, and it has no
+        # .glibc-version either, so only the glibc sysroot gets them named.
+        set -- -lm -lrt -lpthread -ldl "$@"
+    fi
 fi
 
 # A -flto link compiles the bitcode in the linker. mold does so itself, with the

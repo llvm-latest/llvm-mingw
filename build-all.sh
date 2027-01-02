@@ -81,6 +81,12 @@ while [ $# -gt 0 ]; do
     --no-mold)
         NO_MOLD=1
         ;;
+    --glibc-sysroot=*)
+        GLIBC_SYSROOT_ARGS="$GLIBC_SYSROOT_ARGS --version=${1#*=}"
+        ;;
+    --no-glibc-sysroot)
+        NO_GLIBC_SYSROOT=1
+        ;;
     --wipe-runtimes)
         WIPE_RUNTIMES=1
         ;;
@@ -140,7 +146,7 @@ while [ $# -gt 0 ]; do
     shift
 done
 if [ -z "$PREFIX" ]; then
-    echo "$0 [--host-clang[=clang]] [--enable-asserts] [--disable-dylib] [--with-clang] [--use-linker=linker] [--thinlto] [--full-llvm] [--disable-lldb] [--disable-lldb-mi] [--disable-clang-tools-extra] [--host=triple] [--with-default-win32-winnt=0x601] [--with-default-msvcrt=ucrt] [--enable-cfguard|--disable-cfguard] [--no-runtimes] [--llvm-only] [--no-tools] [--wipe-runtimes] [--clean-runtimes] [--stage1] [--profile[=type]] [--pgo[=profile]] [--full-pgo[=type]] [--native] dest [pgo-dest]"
+    echo "$0 [--host-clang[=clang]] [--enable-asserts] [--disable-dylib] [--with-clang] [--use-linker=linker] [--thinlto] [--full-llvm] [--disable-lldb] [--disable-lldb-mi] [--disable-clang-tools-extra] [--host=triple] [--with-default-win32-winnt=0x601] [--with-default-msvcrt=ucrt] [--enable-cfguard|--disable-cfguard] [--no-runtimes] [--llvm-only] [--no-tools] [--wipe-runtimes] [--clean-runtimes] [--stage1] [--profile[=type]] [--pgo[=profile]] [--full-pgo[=type]] [--native] [--glibc-sysroot=<version>] dest [pgo-dest]"
     exit 1
 fi
 if [ -n "$PREFIX_PGO" ] && [ -z "$PGO" ] && [ -z "$FULL_PGO" ]; then
@@ -238,6 +244,25 @@ if [ -z "$NO_MOLD" ]; then
     # helpers that are built below must not pick it up. The scripts that link
     # programs name the binary explicitly instead (-fuse-ld=mold with
     # -B$PREFIX/bin, --ld-path in build-llvm.sh).
+fi
+
+if [ -z "$NO_GLIBC_SYSROOT" ] && [ "$(uname)" = "Linux" ] && [ -z "$HOST" ]; then
+    # Install the sysroot of an old glibc before anything is built, so that
+    # the host binaries ask for that glibc instead of the one of the build
+    # machine. The build scripts take it from the environment, and
+    # install-wrappers.sh points the toolchain at it afterwards.
+    GLIBC_HOST="$(uname -m)-unknown-linux-gnu"
+    # 2.17 has no packages for the architectures that came later; the oldest
+    # that has them there is the 2.28 of Debian 10, the glibc of
+    # manylinux_2_28, so an aarch64 build asks for that one by default.
+    if [ -z "$GLIBC_SYSROOT_ARGS" ] && [ "$(uname -m)" != "x86_64" ]; then
+        GLIBC_SYSROOT_ARGS="--version=2.28"
+    fi
+    ./install-glibc-sysroot.sh $PREFIX $GLIBC_SYSROOT_ARGS
+    GLIBC_SYSROOT="$PREFIX/$GLIBC_HOST"
+    if [ -d "$GLIBC_SYSROOT" ]; then
+        export GLIBC_SYSROOT
+    fi
 fi
 
 if [ -z "$NO_TOOLS" ]; then

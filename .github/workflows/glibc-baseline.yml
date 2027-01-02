@@ -1,0 +1,74 @@
+name: glibc baseline
+
+# The runners track the newest Ubuntu, so a toolchain built on them asks for
+# its glibc. Build against the sysroot of an older distribution instead, and
+# check what the result asks for. The stage1 build answers that, so no PGO.
+
+on:
+  push:
+    paths:
+      - '.github/workflows/glibc-baseline.yml'
+      - 'install-glibc-sysroot.sh'
+      - 'check-glibc-baseline.sh'
+      - 'install-dependencies.sh'
+      - 'build-*.sh'
+      - 'install-wrappers.sh'
+  workflow_dispatch:
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # 2.17 has no arm64 packages, so arm64 builds against 2.28.
+          - runner: ubuntu-26.04
+            baseline: 2.17
+          - runner: ubuntu-26.04-arm
+            baseline: 2.28
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install dependencies
+        run: ./install-dependencies.sh
+      - uses: rui314/setup-mold@v1
+      - name: Build the stage1 toolchain
+        run: |
+          # Skip the dependencies that would tie the binaries to the runner.
+          LLVM_CMAKEFLAGS="-DLLVM_ENABLE_LIBXML2=OFF -DLLDB_ENABLE_PYTHON=OFF" \
+              ./build-all.sh --stage1 --native \
+                  --glibc-sysroot=${{ matrix.baseline }} \
+                  $(pwd)/install/llvm-mingw
+      - name: What the toolchain itself asks for
+        run: |
+          # Reported, not enforced: these are built with the compiler of the
+          # build machine where they are not built against the sysroot.
+          ./check-glibc-baseline.sh install/llvm-mingw | tail -10
+      - name: What it builds for the host
+        run: |
+          # What a user gets: the configuration points clang at the sysroot.
+          mkdir -p native-check
+          cat > native-check/hello.cc <<'EOF'
+          #include <cstdio>
+          #include <thread>
+
+          int main() {
+              int n = 0;
+              std::thread t([&n] { n = 1; });
+              t.join();
+              std::printf("hello, n=%d\n", n);
+          }
+          EOF
+          install/llvm-mingw/bin/clang++ native-check/hello.cc \
+              -o native-check/hello
+          ./native-check/hello
+          # The program, and the C++ library that it needs at run time.
+          ./check-glibc-baseline.sh --max=${{ matrix.baseline }} native-check
+          ./check-glibc-baseline.sh --max=${{ matrix.baseline }} \
+              install/llvm-mingw/lib
+      - name: What it builds for Windows
+        run: |
+          install/llvm-mingw/bin/clang --version | head -3
+          echo 'int main(void) { return 0; }' > hello.c
+          install/llvm-mingw/bin/x86_64-w64-mingw32-clang hello.c -o hello.exe
+          file hello.exe
